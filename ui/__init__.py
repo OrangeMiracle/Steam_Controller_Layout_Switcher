@@ -1,0 +1,60 @@
+"""Material 3 Expressive frontend package for the Steam Controller Profile Switcher."""
+
+from ui.m3_theme import (
+    M3Colors,
+    M3Shape,
+    M3Space,
+    M3State,
+    M3Theme,
+    WidgetAnimator,
+    apply_win11_dwm_styling,
+    blend_hex,
+    enable_high_dpi_awareness,
+)
+from ui.m3_widgets import (
+    M3Button,
+    M3Card,
+    M3Chip,
+    M3ControllerBatteryPill,
+    M3FlatGameCard,
+    M3FlatProfileCard,
+    M3FlatSchemeCard,
+    M3ScrollableFrame,
+    M3SearchBar,
+    M3SegmentedNav,
+    M3Snackbar,
+    M3Switch,
+    rounded_rect_points,
+)
+from ui.main_window import CompanionSchemeDrawer, MainWindow
+from ui.tray_icon import TrayIcon, create_gamepad_hicon, format_tray_tooltip
+
+__all__ = [
+    "CompanionSchemeDrawer",
+    "M3Button",
+    "M3Card",
+    "M3Chip",
+    "M3Colors",
+    "M3ControllerBatteryPill",
+    "M3FlatGameCard",
+    "M3FlatProfileCard",
+    "M3FlatSchemeCard",
+    "M3ScrollableFrame",
+    "M3SearchBar",
+    "M3SegmentedNav",
+    "M3Shape",
+    "M3Snackbar",
+    "M3Space",
+    "M3State",
+    "M3Switch",
+    "M3Theme",
+    "MainWindow",
+    "TrayIcon",
+    "WidgetAnimator",
+    "apply_win11_dwm_styling",
+    "blend_hex",
+    "create_gamepad_hicon",
+    "enable_high_dpi_awareness",
+    "format_tray_tooltip",
+    "rounded_rect_points",
+]
