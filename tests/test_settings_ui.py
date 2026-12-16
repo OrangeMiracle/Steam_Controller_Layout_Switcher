@@ -45,16 +45,17 @@ class SettingsControlTests(TestCase):
     def tearDown(self):
         self.assertEqual(self.errors, [])
 
-    def test_single_launcher_fits_and_follows_compat_switch(self):
+    def test_both_launchers_fit_and_follow_compat_switch(self):
         w = self.window
         row = w.hajimi_experiment_row
-        btn = w.hajimi_launch_btn
-        self.assertEqual(btn._text, "启动基米包")
+        buttons = (w.hajimi_launch_btn, w.hajimi_press_btn)
+        self.assertEqual([btn._text for btn in buttons], ["启动基米包", "开始按压实验启动"])
         for width in (512, 580):
             w.root.geometry(f"{w.theme.dp(width)}x{w.theme.dp(349)}+0+0")
             w.root.update()
-            self.assertLessEqual(btn.winfo_x() + btn.winfo_width(), btn.master.winfo_width())
-            self.assertLessEqual(btn.winfo_y() + btn.winfo_height(), btn.master.winfo_height())
+            for btn in buttons:
+                self.assertLessEqual(btn.winfo_x() + btn.winfo_width(), btn.master.winfo_width())
+                self.assertLessEqual(btn.winfo_y() + btn.winfo_height(), btn.master.winfo_height())
             for label in (c for c in row.body.winfo_children()
                           if isinstance(c, tk.Label) and c.winfo_ismapped()):
                 self.assertLessEqual(label.winfo_reqwidth(), label.winfo_width())
@@ -64,7 +65,8 @@ class SettingsControlTests(TestCase):
             w._settings.launcher_compat_mode = enabled
             w._sync_hajimi_experiment_visibility()
             w.root.update()
-            self.assertEqual(bool(btn.winfo_ismapped()), enabled)
+            for btn in buttons:
+                self.assertEqual(bool(btn.winfo_ismapped()), enabled)
         w.backend.preview_hajimi_layout.assert_not_called()
         w.backend.launch_hajimi_lan_experiment.assert_not_called()
 

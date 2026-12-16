@@ -1665,7 +1665,7 @@ class MainWindow:
             row.body,
             text=(
                 "按《黑夜君临》当前启用的二代 SC 布局启动。有线、2.4G 接收器和蓝牙通用。\n"
-                "仅静态换键：「开始按压」会跟随按住，自动弹起与定时宏不可用。"
+                "静态启动仅换键：「开始按压」会跟随按住，自动弹起与定时宏不可用。"
             ),
             font=self.theme.body_small,
             fg=M3Colors.ON_SURFACE_VARIANT,
@@ -1714,6 +1714,38 @@ class MainWindow:
         )
         self.hajimi_launch_btn.grid(row=3, column=0, sticky="e", pady=(self.theme.dp(8), 0))
 
+        press_desc_lbl = tk.Label(
+            row.body,
+            text=(
+                "开始按压实验（仅供局域网）：可转换的单一「开始按压」手柄数字键"
+                "约 20 毫秒后自动松开，按住不连发；未实现复杂宏。"
+            ),
+            font=self.theme.body_small,
+            fg=M3Colors.ON_SURFACE_VARIANT,
+            bg=M3Colors.SURFACE_CONTAINER,
+            anchor="w",
+            justify="left",
+            wraplength=self.theme.dp(340),
+        )
+        press_desc_lbl.grid(row=4, column=0, sticky="ew", pady=(self.theme.dp(8), 0))
+        row.body.bind(
+            "<Configure>",
+            lambda e, lbl=press_desc_lbl: lbl.configure(wraplength=max(200, e.width - 4)),
+            add="+",
+        )
+
+        self.hajimi_press_btn = M3Button(
+            row.body,
+            self.theme,
+            text="开始按压实验启动",
+            icon="bolt",
+            variant="outlined",
+            size="sm",
+            command=lambda: self._on_launch_hajimi_experiment(start_press=True),
+            parent_bg=M3Colors.SURFACE_CONTAINER,
+        )
+        self.hajimi_press_btn.grid(row=5, column=0, sticky="e", pady=(self.theme.dp(8), 0))
+
         self._sync_hajimi_experiment_visibility()
 
     def _hajimi_experiment_enabled(self) -> bool:
@@ -1747,7 +1779,7 @@ class MainWindow:
             return
         self._sync_hajimi_status(status)
 
-    def _on_launch_hajimi_experiment(self) -> None:
+    def _on_launch_hajimi_experiment(self, start_press: bool = False) -> None:
         if getattr(self, "_hajimi_launch_busy", False):
             return
         if self._closed or not self._hajimi_experiment_enabled():
@@ -1756,7 +1788,7 @@ class MainWindow:
         self._set_hajimi_launch_busy(True)
         started = False
         try:
-            started = self._preview_and_launch_hajimi()
+            started = self._preview_and_launch_hajimi(start_press)
         finally:
             if not started:
                 self._set_hajimi_launch_busy(False)
@@ -1771,14 +1803,16 @@ class MainWindow:
         self._set_hajimi_launch_disabled(busy)
 
     def _set_hajimi_launch_disabled(self, disabled: bool) -> None:
-        button = getattr(self, "hajimi_launch_btn", None)
-        if button is not None:
-            button.configure_button(disabled=disabled)
+        for name in ("hajimi_launch_btn", "hajimi_press_btn"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure_button(disabled=disabled)
 
-    def _set_hajimi_launch_text(self, text: str) -> None:
-        button = getattr(self, "hajimi_launch_btn", None)
+    def _set_hajimi_launch_text(self, start_press: bool, text: str = "") -> None:
+        name = "hajimi_press_btn" if start_press else "hajimi_launch_btn"
+        button = getattr(self, name, None)
         if button is not None:
-            button.configure_button(text=text)
+            button.configure_button(text=text or ("开始按压实验启动" if start_press else "启动基米包"))
 
     def _show_hajimi_error(self, title: str, detail: str) -> None:
         if self._closed:
@@ -1788,10 +1822,12 @@ class MainWindow:
         except Exception:
             self.snackbar.show(f"{title}: {detail}", level="error", duration_ms=5000)
 
-    def _preview_and_launch_hajimi(self) -> bool:
+    def _preview_and_launch_hajimi(self, start_press: bool = False) -> bool:
         """返回 True 表示后台启动线程已接手，忙碌状态由完成回调解除。"""
+        # 静态入口保持无参数调用。
+        options = {"start_press": True} if start_press else {}
         try:
-            ok, preview = self.backend.preview_hajimi_layout()
+            ok, preview = self.backend.preview_hajimi_layout(**options)
         except Exception as exc:
             ok, preview = False, str(exc)
         if not ok:
@@ -1799,12 +1835,22 @@ class MainWindow:
             return False
         if self._closed or not self._hajimi_experiment_enabled():
             return False
+        title = "开始按压实验启动" if start_press else "启动基米包"
+        notice = (
+            "实验版仅供局域网。针对 Steam 当前方案中可转换的单一「开始按压」手柄数字键，"
+            "随本次启动器进程树加载定制 SDL3（基于 3.4.18，官方 SDL3_DYNAMIC_API），"
+            "约 20 毫秒后自动松开；按住不连发，未实现复杂宏。\n"
+            "这不是 Steam 原生输入，不依赖虚拟手柄驱动，不修改游戏或 Steam 文件。"
+            "加载失败时可能仍是静态映射；遇到异常请关闭启动器，再用「启动基米包」。\n\n"
+            if start_press
+            else ""
+        )
         try:
             confirmed = messagebox.askokcancel(
-                "启动基米包",
+                title,
                 "以下布局映射仅用于这次新启动的基米包。\n"
                 "请先连好手柄、关闭旧的启动器；进入新启动器后保留 LAN 选择。\n\n"
-                f"{preview}\n\n"
+                f"{notice}{preview}\n\n"
                 "启动时会再次读取最新布局。确定启动吗？",
                 icon=messagebox.WARNING,
                 default=messagebox.CANCEL,
@@ -1821,30 +1867,33 @@ class MainWindow:
         def worker() -> None:
             # 后台线程只调用后端；界面更新经 dispatch_to_ui 回到 Tk 线程。
             try:
-                ok, msg = self.backend.launch_hajimi_lan_experiment()
+                ok, msg = self.backend.launch_hajimi_lan_experiment(**options)
             except Exception as exc:
                 ok, msg = False, str(exc)
-            self.dispatch_to_ui(lambda: self._finish_hajimi_launch(ok, msg))
+            self.dispatch_to_ui(lambda: self._finish_hajimi_launch(ok, msg, start_press))
 
-        self._set_hajimi_launch_text("正在启动…")
+        self._set_hajimi_launch_text(start_press, "正在启动…")
         try:
             threading.Thread(target=worker, name="hajimi-launch", daemon=True).start()
         except RuntimeError as exc:
-            self._set_hajimi_launch_text("启动基米包")
-            self._show_hajimi_error("基米包启动失败", str(exc))
+            self._set_hajimi_launch_text(start_press)
+            error_title = "开始按压实验启动失败" if start_press else "基米包启动失败"
+            self._show_hajimi_error(error_title, str(exc))
             return False
         return True
 
-    def _finish_hajimi_launch(self, ok: bool, msg: str) -> None:
+    def _finish_hajimi_launch(self, ok: bool, msg: str, start_press: bool = False) -> None:
         if self._closed:
             return
-        self._set_hajimi_launch_text("启动基米包")
+        self._set_hajimi_launch_text(start_press)
         self._set_hajimi_launch_busy(False)
         self._refresh_hajimi_status()
         if not ok:
-            self._show_hajimi_error("基米包启动失败", msg or "未返回具体原因。")
+            error_title = "开始按压实验启动失败" if start_press else "基米包启动失败"
+            self._show_hajimi_error(error_title, msg or "未返回具体原因。")
             return
-        self.snackbar.show(msg or "已请求启动基米包", level="success", duration_ms=5000)
+        fallback = "已请求开始按压实验启动" if start_press else "已请求启动基米包"
+        self.snackbar.show(msg or fallback, level="success", duration_ms=5000)
 
     # ------------------------------------------------------------------
     # Multi-Scheme Companion Drawer & Rigid Window Lockstep Handlers

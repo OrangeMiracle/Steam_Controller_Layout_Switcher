@@ -1,6 +1,8 @@
 /build/
 /dist/
 /.pack-static-work/
+/.pack-pulse-work/
+/native/out/
 settings*.json
 .local-settings/
 /diagnostics/

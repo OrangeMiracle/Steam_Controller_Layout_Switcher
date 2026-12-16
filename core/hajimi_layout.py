@@ -1,4 +1,4 @@
-"""从 Steam 当前布局的基础预设生成静态 SDL 映射。"""
+"""从 Steam 基础预设生成 SDL 映射，单独记录可按物理来源处理的开始按压。"""
 
 from __future__ import annotations
 
@@ -47,6 +47,9 @@ _LABELS = {
 }
 _STICKS = {"joystick": "left", "left_joystick": "left", "right_joystick": "right"}
 _TRIGGERS = {"left_trigger": "lefttrigger", "right_trigger": "righttrigger"}
+_RAW_BUTTONS = {k: raw for k, raw in SDL_DEFAULT_BINDINGS if raw.startswith("b")}
+# 十字键使用帽开关，Guide 另有 SDL 的最短事件时间，均不承诺 20 ms。
+_DIGITAL_TARGETS = _RAW_BUTTONS.keys() - {"guide"}
 
 
 @dataclass(frozen=True)
@@ -57,12 +60,31 @@ class LayoutConversion:
     paddles: tuple[str, ...]
     warnings: tuple[str, ...]
     controller_type: str = ""
+    # (SDL 原始按钮, 显示名)。同一逻辑键可同时来自普通按压和开始按压。
+    start_presses: tuple[tuple[str, str], ...] = ()
+    start_press_mapping: str = ""
 
-    def summary(self) -> str:
+    @property
+    def start_press_sources(self) -> tuple[str, ...]:
+        return tuple(raw for raw, _ in self.start_presses)
+
+    def start_press_notice(self) -> str:
+        buttons = "、".join(label for _, label in self.start_presses)
+        return (
+            f"仅限局域网（LAN）。「开始按压」{buttons}，每次按下输出一次，约 20 ms 后自动弹起。"
+            "需要游戏采用随附的 SDL3 库和映射，无法保证生效。不支持定时宏。"
+        )
+
+    def summary(self, *, start_press: bool = False) -> str:
+        kind = "SDL 开始按压实验" if start_press else "静态 SDL 映射"
+        limits = self.start_press_notice() if start_press else STATIC_LIMITS
+        if not start_press and self.start_presses:
+            buttons = "、".join(label for _, label in self.start_presses)
+            limits += f"\n{buttons} 的瞬发按普通按压映射，松开实体键时释放。"
         return "\n".join((
-            f"「{self.title}」静态 SDL 映射，已转换 {self.converted} 项。",
+            f"「{self.title}」{kind}，已转换 {self.converted} 项。",
             "    ".join(self.paddles),
-            STATIC_LIMITS,
+            limits,
             *self.warnings,
         ))
 
@@ -98,6 +120,32 @@ def _direct_target(effects: tuple[dict, ...], warnings: tuple[str, ...]) -> str:
     if any(effect.get(k) for k in ("delay_start", "delay_end", "toggle", "repeat_ms", "cycle")):
         return ""
     return effect["targets"][0]
+
+
+def _plain_start(body: VdfNode, preset: str) -> bool:
+    """仅在 _direct_target 成功后检查原始结构，排除解析器跳过的空激活器和模拟动作。"""
+    groups = _groups(body, "activators")
+    if len(groups) != 1 or len(groups[0]) != 1:
+        return False
+    kind, action = groups[0][0]
+    if kind.casefold() != "start_press" or not isinstance(action, list):
+        return False
+    if any(key.casefold() not in {"settings", "bindings"} for key, _ in action):
+        return False
+    # 配置值重复时常规解析取末项，不据此断定动作无时序。
+    settings = [key.casefold() for group in _groups(action, "settings") for key, _ in group]
+    if len(settings) != len(set(settings)):
+        return False
+    bindings = _groups(action, "bindings")
+    if len(bindings) != 1 or len(bindings[0]) != 1:
+        return False
+    _, value = bindings[0][0]
+    if not isinstance(value, str):
+        return False
+    command = value.partition(",")[0].casefold().split()
+    return (len(command) == 2 and command[0] == "xinput_button") or (
+        len(command) == 3 and command[0] == "game_action" and command[1] == preset.casefold()
+    )
 
 
 def _axis_targets(group: VdfNode, slot: str, preset: str) -> dict[str, str]:
@@ -145,6 +193,7 @@ def convert_layout(text: str) -> LayoutConversion:
     name = _find_child_str(preset, "name")
     groups = _groups(root, "group")
     changes: dict[str, str] = {}
+    candidates: list[tuple[str, str]] = []
     notes: dict[str, list[str]] = {}
     seen = set()
     slots = set()
@@ -206,7 +255,12 @@ def convert_layout(text: str) -> LayoutConversion:
             elif target:
                 assign(source, target)
                 if rules[0]["kind"] == "start":
-                    notes.setdefault("瞬发", []).append(label)
+                    if (source in _RAW_BUTTONS and target in _DIGITAL_TARGETS
+                            and not rules[0].get("long_ms") and not rules[0].get("double_ms")
+                            and _plain_start(body, name)):
+                        candidates.append((source, target))
+                    else:
+                        notes.setdefault("瞬发", []).append(label)
                 continue
             else:
                 assign(source, "")
@@ -233,6 +287,17 @@ def convert_layout(text: str) -> LayoutConversion:
             "未转换" if source in seen else "默认"
         )
         paddles.append(f"{key}→{label}")
+    bindings = _bindings(changes)
+    # 同一逻辑键同时来自帽开关或轴时，短按释放可能中断另一条仍按住的输入。
+    shared = {target for target, raw in bindings if not raw.startswith("b")}
+    starts = []
+    for source, target in candidates:
+        label = _LABELS.get(source, source.upper())
+        if target in shared:
+            notes.setdefault("瞬发", []).append(label)
+            continue
+        dest = _LABELS.get(target, target.upper())
+        starts.append((_RAW_BUTTONS[source], f"{label}→{dest}"))
     for note, keys in notes.items():
         if note == "瞬发":
             warnings.append("、".join(keys) + " 的瞬发按普通按压映射，松开实体键时释放。")
@@ -242,6 +307,13 @@ def convert_layout(text: str) -> LayoutConversion:
             warnings.append("、".join(keys) + " 的键鼠绑定未转换，仍由 Steam 处理。")
         else:
             warnings.append(f"{len(keys)} 项{note}未转换，保留基本操作。")
-    mapping = render_sdl_mappings(_bindings(changes))
+    mapping = render_sdl_mappings(bindings)
+    starts.sort(key=lambda entry: int(entry[0][1:]))
+    # 原始背键别名仅供普通映射使用。实验中 R4 等只输出其绑定目标。
+    pulsed = {raw for raw, _ in starts}
+    pulse_mapping = render_sdl_mappings(
+        (target, raw) for target, raw in bindings
+        if raw not in pulsed or target not in _PADDLES.values()
+    ) if starts else ""
     return LayoutConversion(title, mapping, len(changes), tuple(paddles), tuple(warnings),
-                            controller_type)
+                            controller_type, tuple(starts), pulse_mapping)

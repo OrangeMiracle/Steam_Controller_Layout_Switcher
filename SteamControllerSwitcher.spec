@@ -1,7 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller --onedir --noconsole build specification for Steam 手柄方案切换器."""
 
+import ast
+import hashlib
 import os
+from pathlib import Path
 
 block_cipher = None
 
@@ -164,7 +167,7 @@ a.datas = [
 def _blocked(path):
     normalized = "/" + path.replace("\\", "/").casefold() + "/"
     return "/assets/pad/" in normalized or any(
-        part.startswith(("vigem", "vgamepad", "sdl3", "libsdl3"))
+        part.startswith(("vigem", "vgamepad", "sdl3", "libsdl3", "switchersdl3"))
         or "core." + part.split(".")[0] in _BLOCKED_MODULES
         or part in _BLOCKED_MODULES
         for part in normalized.split("/")
@@ -175,6 +178,28 @@ for table in (a.pure, a.scripts, a.binaries, a.datas, a.zipped_data):
     for target, source, _ in table:
         if _blocked(target) or (source and _blocked(source)):
             raise SystemExit(f"Forbidden controller dependency: {target} ({source})")
+
+# Only admit the explicitly pinned build after checking implicit dependencies.
+# Keep the DLL as DATA to preserve its exact bytes and avoid dependency scanning.
+root = Path(SPECPATH)
+pulse_dll = root / "native/out/SwitcherSDL3.dll"
+if pulse_dll.exists():
+    license_file = root / "native/SDL3-LICENSE.txt"
+    if not license_file.is_file() or not license_file.read_bytes().strip():
+        raise SystemExit("Missing native/SDL3-LICENSE.txt")
+    module = ast.parse((root / "core/hajimi_pulse.py").read_text(encoding="utf-8-sig"))
+    pins = [
+        ast.literal_eval(node.value)
+        for node in module.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "PULSE_DLL_SHA256" for t in node.targets)
+    ]
+    if pins != [hashlib.sha256(pulse_dll.read_bytes()).hexdigest()]:
+        raise SystemExit("SwitcherSDL3.dll SHA-256 mismatch or missing pin")
+    for asset in (pulse_dll, license_file):
+        a.datas.append((os.path.join("pulse", asset.name), str(asset), "DATA"))
+else:
+    print("No native/out/SwitcherSDL3.dll found. Building without pulse support.")
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

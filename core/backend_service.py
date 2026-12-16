@@ -1196,13 +1196,13 @@ class BackendService:
         self._notify_subscribers()
         return (True, f"已为《{game_name}》部署「自用SC (通用XInput)」{bak_hint}")
 
-    def preview_hajimi_layout(self) -> tuple[bool, str]:
+    def preview_hajimi_layout(self, *, start_press: bool = False) -> tuple[bool, str]:
         """预览本次转换，不启动任何进程。"""
-        return self._hajimi_request(preview=True)
+        return self._hajimi_request(preview=True, start_press=start_press)
 
-    def launch_hajimi_lan_experiment(self) -> tuple[bool, str]:
+    def launch_hajimi_lan_experiment(self, *, start_press: bool = False) -> tuple[bool, str]:
         """确认后重读当前布局，保持现有 AppID 和兼容守护策略。"""
-        return self._hajimi_request(preview=False)
+        return self._hajimi_request(preview=False, start_press=start_press)
 
     def _hajimi_blocker(self) -> str:
         if self._is_shutdown:
@@ -1217,7 +1217,7 @@ class BackendService:
             return "请先交还 Steam 控制，或锁定黑夜君临的当前布局。"
         return ""
 
-    def _hajimi_request(self, *, preview: bool) -> tuple[bool, str]:
+    def _hajimi_request(self, *, preview: bool, start_press: bool = False) -> tuple[bool, str]:
         if not self._hajimi_launch_lock.acquire(blocking=False):
             return False, "正在准备基米包启动。"
         try:
@@ -1239,7 +1239,7 @@ class BackendService:
 
             third_party = bool(route.families) and route.families.isdisjoint({"steam", "remote", "unknown"})
             result = self._hajimi_experiment.launch(
-                root, loaded, preview=preview, commit_guard=commit_guard,
+                root, loaded, preview=preview, start_press=start_press, commit_guard=commit_guard,
                 standard_notice=(route.notice or "沿用 Steam 的手柄设置。") if third_party else "",
             )
             if result[0] and not preview:

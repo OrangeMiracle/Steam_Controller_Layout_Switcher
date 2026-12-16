@@ -1,5 +1,6 @@
 """离线回归。仅使用临时配置、模拟日志和模拟 Steam 指令。"""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ with patch("ctypes.WinDLL"):
     from core.backend_service import BackendService
 
 from core.hajimi_layout import convert_layout
+from core.hajimi_pulse import verified_pulse_library
 from core.models import AppSettings, GameSavedScheme
 from core.steam_scanner import parse_text_vdf_dict
 from core.vdf_converter import (
@@ -40,6 +42,79 @@ def triton_vdf():
         '"group" { "id" "41" "mode" "switches" "inputs" { ' + buttons + ' } } '
         '"preset" { "name" "fnr_controls" "group_source_bindings" { "41" "switch active" } } }'
     )
+
+
+def start_layout():
+    face = (
+        '"group" { "id" "42" "mode" "four_buttons" "inputs" { '
+        '"button_b" { "activators" { "Start_Press" { "bindings" { '
+        '"binding" "game_action fnr_controls pad_r_right, , " } } } } } } '
+    )
+    return triton_vdf().replace('"preset"', face + '"preset"').replace(
+        '"41" "switch active"', '"41" "switch active" "42" "button_diamond active"')
+
+
+class StartPressTests(TestCase):
+    def test_only_single_active_digital_start_presses_are_pulsed(self):
+        self.assertEqual(convert_layout(start_layout()).start_press_sources, ("b1", "b12"))
+        for old, new in (
+            ("Start_Press", "Full_Press"),
+            ('"Start_Press" {', '"Start_Press" { "settings" { "delay_end" "35" }'),
+            ('"Start_Press" {', '"Start_Press" { "settings" { "toggle" "1" }'),
+            ('"Start_Press" {', '"Full_Press" {} "Start_Press" {'),
+            ('"Start_Press" { "bindings" {', '"Start_Press" { "bindings" { "binding" "key_press Q, , "'),
+            ("pad_r_thumb", "pad_l_trigger"),
+            ("game_action fnr_controls pad_r_thumb", "xinput_button GUIDE"),
+            ("game_action fnr_controls pad_r_thumb", "xinput_button DPAD_UP"),
+            ("game_action fnr_controls pad_r_thumb", "game_action other pad_r_thumb"),
+        ):
+            with self.subTest(replacement=new):
+                self.assertEqual(convert_layout(triton_vdf().replace(old, new)).start_press_sources, ())
+        inactive = start_layout().replace("button_diamond active", "button_diamond inactive")
+        self.assertEqual(convert_layout(inactive).start_press_sources, ("b12",))
+
+    def test_shared_hat_source_excluded_and_experimental_paddle_has_one_output(self):
+        dpad = (
+            '"group" { "id" "45" "mode" "dpad" "inputs" { '
+            '"dpad_north" { "activators" { "Full_Press" { "bindings" { '
+            '"binding" "xinput_button B, , " } } } } } } '
+        )
+        text = start_layout().replace('"preset"', dpad + '"preset"').replace(
+            '"41" "switch active"', '"41" "switch active" "45" "dpad active"')
+        layout = convert_layout(text)
+        self.assertEqual(layout.start_press_sources, ("b12",))
+        self.assertIn("paddle1:b12", layout.mapping)
+        for line in layout.start_press_mapping.splitlines():
+            self.assertIn("b:h0.1", line)
+            self.assertIn("paddle2:b13", line)
+            self.assertEqual([b for b in line.split(",") if b.endswith(":b12")], ["rightstick:b12"])
+
+    def test_frozen_library_is_checked_without_loading_binary(self):
+        data = b"fixture, not a library"
+        with (
+            TemporaryDirectory() as root,
+            patch("sys.frozen", True, create=True),
+            patch("sys._MEIPASS", root, create=True),
+            patch("core.hajimi_pulse.PULSE_DLL_SHA256", hashlib.sha256(data).hexdigest()),
+            patch("ctypes.CDLL", side_effect=AssertionError),
+            patch("ctypes.WinDLL", side_effect=AssertionError),
+        ):
+            library = Path(root) / "pulse" / "SwitcherSDL3.dll"
+            library.parent.mkdir()
+            with self.assertRaises(ValueError):
+                verified_pulse_library()
+            library.write_bytes(data)
+            self.assertEqual(verified_pulse_library(), str(library))
+            library.write_bytes(data + b"modified")
+            with self.assertRaises(ValueError):
+                verified_pulse_library()
+            unsafe = Path(root) / "comma,folder"
+            other = unsafe / "pulse" / library.name
+            other.parent.mkdir(parents=True)
+            other.write_bytes(data)
+            with patch("sys._MEIPASS", str(unsafe)):
+                with self.assertRaises(ValueError):
+                    verified_pulse_library()
 
 
 class BackButtonTests(TestCase):
@@ -282,6 +357,73 @@ class HajimiExperimentTests(OfflineBackendCase):
         self.assertIn("dpup:b13", self.mapped_buttons())
         self.assertNotIn("a:b13", self.mapped_buttons())
 
+    @patch("core.hajimi_experiment.verified_pulse_library")
+    def test_explicit_start_press_reloads_sources_and_is_child_only(self, library):
+        before = os.environ.copy()
+        library.return_value = str(Path(self.EXE).with_name("SwitcherSDL3.dll"))
+        self.spawn.return_value.poll.return_value = 0
+        self.vdf(GAME).write_text(start_layout(), encoding="utf-8")
+        ok, preview = self.service.preview_hajimi_layout(start_press=True)
+        self.assertTrue(ok, preview)
+        for term in ("LAN", "20 ms", "B→B", "R4→R3", "宏"):
+            self.assertIn(term, preview)
+        self.spawn.assert_not_called()
+        changed = (start_layout().replace('"button_b"', '"button_x"').replace("pad_r_right", "pad_r_up")
+                   .replace("button_back_left_upper", "temporary")
+                   .replace("button_back_right_upper", "button_back_left_upper")
+                   .replace("temporary", "button_back_right_upper"))
+        for layout, buttons in ((changed, "b2,b13"), (start_layout(), "b1,b12")):
+            self.vdf(GAME).write_text(layout, encoding="utf-8")
+            self.spawn.reset_mock()
+            ok, message = self.service.launch_hajimi_lan_experiment(start_press=True)
+            self.assertTrue(ok, message)
+            self.mapped_buttons()
+            mapping = convert_layout(layout).start_press_mapping
+            rules = ";".join(f"{line[:32]}:{buttons}" for line in mapping.splitlines())
+            self.spawn.assert_called_once_with(
+                [self.EXE], cwd=os.path.dirname(self.EXE), shell=False,
+                env={**before, self.CONFIG: mapping, "SCS_START_PRESS": rules,
+                     "SDL3_DYNAMIC_API": library.return_value},
+            )
+            self.assertEqual(before, os.environ.copy())
+        library.reset_mock()
+        self.launch(True)
+        library.assert_not_called()
+        self.assertEqual(self.spawn.call_args.kwargs["env"],
+                         {**before, self.CONFIG: convert_layout(start_layout()).mapping})
+
+    @patch("core.hajimi_experiment.verified_pulse_library", return_value="fixture.dll")
+    def test_experiment_rejects_environment_conflicts_and_disabled_hidapi(self, library):
+        for env in ({"SDL3_DYNAMIC_API": "other.dll"}, {"SCS_START_PRESS": "existing"},
+                    {"SDL_JOYSTICK_HIDAPI": "0"}, {"SDL_JOYSTICK_HIDAPI_STEAM": "FaLsE"},
+                    {"SDL_JOYSTICK_HIDAPI": "1", "SDL_JOYSTICK_HIDAPI_STEAM": "0"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                before = os.environ.copy()
+                self.assertFalse(self.service.preview_hajimi_layout(start_press=True)[0])
+                self.assertFalse(self.service.launch_hajimi_lan_experiment(start_press=True)[0])
+                self.assertEqual(os.environ.copy(), before)
+        library.assert_not_called()
+        self.spawn.assert_not_called()
+        with patch.dict(os.environ, {"SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_HIDAPI_STEAM": "1"}):
+            self.assertTrue(self.service.preview_hajimi_layout(start_press=True)[0])
+
+    @patch("core.hajimi_experiment.verified_pulse_library", side_effect=ValueError("校验失败"))
+    def test_pulse_fails_closed_and_static_remains_independent(self, library):
+        for request in (self.service.preview_hajimi_layout, self.service.launch_hajimi_lan_experiment):
+            ok, message = request(start_press=True)
+            self.assertFalse(ok)
+            self.assertIn("校验失败", message)
+        library.reset_mock()
+        ordinary = triton_vdf().replace("Start_Press", "Full_Press")
+        self.vdf(GAME).write_text(ordinary, encoding="utf-8")
+        self.assertFalse(self.service.launch_hajimi_lan_experiment(start_press=True)[0])
+        self.families.return_value = frozenset({"ps"})
+        self.assertFalse(self.service.launch_hajimi_lan_experiment(start_press=True)[0])
+        self.spawn.assert_not_called()
+        self.families.return_value = frozenset()
+        self.launch(True)
+        library.assert_not_called()
+
     def test_face_buttons_replace_default_and_ignore_inactive_group(self):
         face = (
             '"group" { "id" "42" "mode" "four_buttons" "inputs" { '
@@ -400,6 +542,7 @@ class HajimiExperimentTests(OfflineBackendCase):
             ("SDL_JOYSTICK_BLACKLIST_DEVICES", "0x28de/0x1304"),
             ("SDL_HIDAPI_IGNORE_DEVICES", "0x28de/0x1304"),
             ("SDL3_DYNAMIC_API", "custom.dll"),
+            ("SCS_START_PRESS", "unexpected"),
             (self.IGNORE, "0x28de/0x1304"),
             (self.IGNORE, "0x1234/0x5678,0x28DE/0x1304"),
             (self.IGNORE, "@filters.txt"),

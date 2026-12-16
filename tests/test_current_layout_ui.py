@@ -35,6 +35,7 @@ class HajimiExperimentUiTests(TestCase):
         w.sw_launcher_compat.get.return_value = True
         w.hajimi_experiment_row = Mock()
         w.hajimi_launch_btn = Mock()
+        w.hajimi_press_btn = Mock()
         w.backend.preview_hajimi_layout.return_value = (True, "「蓝牙新方案」L4→Y R4→A")
         w.backend.update_settings.side_effect = lambda **kw: SimpleNamespace(**kw)
         dialog = patch("ui.main_window.messagebox.askokcancel", return_value=False)
@@ -67,6 +68,29 @@ class HajimiExperimentUiTests(TestCase):
         w._on_launch_hajimi_experiment()
         self.assertIn("有线新方案", self.confirm.call_args.args[1])
         w.backend.launch_hajimi_lan_experiment.assert_called_once_with()
+
+    def test_pulse_requires_confirmation_and_locks_both_buttons(self):
+        w = self.window
+        w._on_launch_hajimi_experiment(start_press=True)
+        w.backend.preview_hajimi_layout.assert_called_once_with(start_press=True)
+        self.assertEqual(self.confirm.call_args.kwargs["default"], "cancel")
+        for term in ("LAN", "20", "SDL3_DYNAMIC_API", "宏"):
+            self.assertIn(term, self.confirm.call_args.args[1])
+        w.backend.launch_hajimi_lan_experiment.assert_not_called()
+        pending = []
+        self.thread.side_effect = lambda **kw: SimpleNamespace(start=lambda: pending.append(kw["target"]))
+        self.confirm.return_value = True
+        w.backend.launch_hajimi_lan_experiment.return_value = True, "ok"
+        w._on_launch_hajimi_experiment(start_press=True)
+        w._on_launch_hajimi_experiment()
+        self.assertEqual(len(pending), 1)
+        for button in (w.hajimi_launch_btn, w.hajimi_press_btn):
+            button.configure_button.assert_any_call(disabled=True)
+        pending.pop()()
+        w.backend.launch_hajimi_lan_experiment.assert_called_once_with(start_press=True)
+        w.backend.update_settings.assert_not_called()
+        for button in (w.hajimi_launch_btn, w.hajimi_press_btn):
+            button.configure_button.assert_called_with(disabled=False)
 
     def test_preview_failure_or_reentry_never_double_launches(self):
         w = self.window

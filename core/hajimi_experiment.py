@@ -1,4 +1,4 @@
-"""显式启动一次基米包，只给本次启动的进程树传递当前布局的 SDL 映射。"""
+"""只给显式启动的基米包进程树传递 SDL 映射及可选的开始按压配置。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from ctypes import wintypes
 from contextlib import nullcontext
 
 from core.hajimi_layout import STATIC_LIMITS
+from core.hajimi_pulse import render_start_press, verified_pulse_library
 from core.hajimi_source import read_current_layout
 
 HAJIMI_EXE = r"E:\a风林月影\黑夜君临MOD\哈基米整合包-黑夜永不结束\HajimiMod.exe"
@@ -60,7 +61,7 @@ def _running_target() -> str:
         kernel.CloseHandle(handle)
 
 
-def _check_environment() -> None:
+def _check_environment(env: dict[str, str], *, start_press: bool) -> None:
     for key in (
         "SDL_GAMECONTROLLERCONFIG",
         "SDL_GAMECONTROLLERCONFIG_FILE",
@@ -69,9 +70,18 @@ def _check_environment() -> None:
         "SDL_JOYSTICK_BLACKLIST_DEVICES",
         "SDL_HIDAPI_IGNORE_DEVICES",
         "SDL3_DYNAMIC_API",
+        "SCS_START_PRESS",
     ):
-        if os.environ.get(key, "").strip():
+        if env.get(key):
             raise ValueError(f"检测到已有 {key}，请使用原启动方式。")
+    if start_press:
+        # 按 SDL 3.4.18 的 Triton 驱动和 SDL_GetStringBoolean 判断，设备偏好优先。
+        key = "SDL_JOYSTICK_HIDAPI_STEAM"
+        if not env.get(key):
+            key = "SDL_JOYSTICK_HIDAPI"
+        value = env.get(key, "")
+        if value.startswith("0") or value.casefold() == "false":
+            raise ValueError(f"{key} 已关闭，开始按压实验需要 Steam 手柄的 HIDAPI。")
 
 
 def _get_dll_directory() -> str | None:
@@ -97,7 +107,7 @@ def _set_dll_directory(path: str | None) -> None:
 
 
 class HajimiExperiment:
-    """仅给显式启动的子进程传递静态映射，不干预现有进程或设备。"""
+    """仅准备启动器子进程的环境，不干预现有进程或设备。"""
 
     def __init__(self) -> None:
         self._launcher: subprocess.Popen | None = None
@@ -118,7 +128,7 @@ class HajimiExperiment:
 
     def launch(
         self, config_root: str, loaded: str = "", *, preview: bool = False,
-        standard_notice: str = "", commit_guard=nullcontext,
+        start_press: bool = False, standard_notice: str = "", commit_guard=nullcontext,
     ) -> tuple[bool, str]:
         try:
             if self._launcher is not None and self._launcher.poll() is None:
@@ -131,19 +141,30 @@ class HajimiExperiment:
 
             env = os.environ.copy()
             if standard_notice:
+                if start_press:
+                    return False, "当前只检测到第三方手柄，开始按压实验仅适用于二代 Steam Controller。请改用普通启动。"
                 if preview:
                     return True, f"{standard_notice}\n本次普通启动，不添加 SDL 手柄映射。{STATIC_LIMITS}"
                 message = f"已请求普通启动，未添加 SDL 手柄映射。{STATIC_LIMITS}"
             else:
-                _check_environment()
+                _check_environment(env, start_press=start_press)
                 layout = read_current_layout(config_root, loaded)
+                if start_press:
+                    if not layout.start_press_sources or not layout.start_press_mapping:
+                        return False, "当前布局没有可用的单键「开始按压」，请改用静态映射。"
+                    env["SDL3_DYNAMIC_API"] = verified_pulse_library()
+                    env["SCS_START_PRESS"] = render_start_press(layout.start_press_sources)
                 if preview:
-                    return True, layout.summary()
-                env["SDL_GAMECONTROLLERCONFIG"] = layout.mapping
-                message = (
-                    f"已向启动器传递静态 SDL 映射（转换 {layout.converted} 项）。"
-                    f"{STATIC_LIMITS}请在基米包选择局域网模式。"
-                )
+                    return True, layout.summary(start_press=start_press)
+                if start_press:
+                    env["SDL_GAMECONTROLLERCONFIG"] = layout.start_press_mapping
+                    message = f"已向启动器传递实验配置。{layout.start_press_notice()}"
+                else:
+                    env["SDL_GAMECONTROLLERCONFIG"] = layout.mapping
+                    message = (
+                        f"已向启动器传递静态 SDL 映射（转换 {layout.converted} 项）。"
+                        f"{STATIC_LIMITS}请在基米包选择局域网模式。"
+                    )
             with commit_guard():
                 self._spawn(env)
                 self.status = message
