@@ -1,4 +1,4 @@
-"""只给显式启动的基米包进程树传递 SDL 映射及可选的开始按压配置。"""
+"""按手柄和当前布局，为本次基米包启动准备 SDL 映射。"""
 
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def _check_environment(env: dict[str, str], *, start_press: bool) -> None:
             key = "SDL_JOYSTICK_HIDAPI"
         value = env.get(key, "")
         if value.startswith("0") or value.casefold() == "false":
-            raise ValueError(f"{key} 已关闭，开始按压实验需要 Steam 手柄的 HIDAPI。")
+            raise ValueError(f"{key} 已关闭，开始按压需要 Steam 手柄的 HIDAPI。可改用静态映射启动。")
 
 
 def _get_dll_directory() -> str | None:
@@ -106,7 +106,7 @@ def _set_dll_directory(path: str | None) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-class HajimiExperiment:
+class HajimiLauncher:
     """仅准备启动器子进程的环境，不干预现有进程或设备。"""
 
     def __init__(self) -> None:
@@ -114,7 +114,7 @@ class HajimiExperiment:
         self.status = ""
 
     def _spawn(self, env: dict[str, str]) -> None:
-        # 冻结版将自身依赖目录加入了 DLL 搜索路径，避免外部启动器继承它。
+        # 避免外部启动器继承 PyInstaller 设置的 DLL 搜索路径。
         previous = _get_dll_directory() if getattr(sys, "frozen", False) else None
         if previous:
             _set_dll_directory(None)
@@ -141,30 +141,29 @@ class HajimiExperiment:
 
             env = os.environ.copy()
             if standard_notice:
-                if start_press:
-                    return False, "当前只检测到第三方手柄，开始按压实验仅适用于二代 Steam Controller。请改用普通启动。"
                 if preview:
-                    return True, f"{standard_notice}\n本次普通启动，不添加 SDL 手柄映射。{STATIC_LIMITS}"
-                message = f"已请求普通启动，未添加 SDL 手柄映射。{STATIC_LIMITS}"
+                    return True, f"{standard_notice}\n仅检测到第三方手柄，本次普通启动，不添加 SDL 手柄映射。"
+                message = "已请求普通启动，未添加 SDL 手柄映射。"
             else:
-                _check_environment(env, start_press=start_press)
                 layout = read_current_layout(config_root, loaded)
-                if start_press:
-                    if not layout.start_press_sources or not layout.start_press_mapping:
-                        return False, "当前布局没有可用的单键「开始按压」，请改用静态映射。"
-                    env["SDL3_DYNAMIC_API"] = verified_pulse_library()
+                use_start_press = start_press and layout.supports_start_press
+                _check_environment(env, start_press=use_start_press)
+                if use_start_press:
+                    try:
+                        env["SDL3_DYNAMIC_API"] = verified_pulse_library()
+                    except (OSError, ValueError) as exc:
+                        return False, f"{exc} 可改用静态映射启动。"
                     env["SCS_START_PRESS"] = render_start_press(layout.start_press_sources)
-                if preview:
-                    return True, layout.summary(start_press=start_press)
-                if start_press:
                     env["SDL_GAMECONTROLLERCONFIG"] = layout.start_press_mapping
-                    message = f"已向启动器传递实验配置。{layout.start_press_notice()}"
+                    message = f"已向启动器传递 SDL 映射。{layout.start_press_notice()}"
                 else:
                     env["SDL_GAMECONTROLLERCONFIG"] = layout.mapping
                     message = (
                         f"已向启动器传递静态 SDL 映射（转换 {layout.converted} 项）。"
                         f"{STATIC_LIMITS}请在基米包选择局域网模式。"
                     )
+                if preview:
+                    return True, layout.summary(start_press=start_press)
             with commit_guard():
                 self._spawn(env)
                 self.status = message

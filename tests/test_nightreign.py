@@ -73,7 +73,7 @@ class StartPressTests(TestCase):
         inactive = start_layout().replace("button_diamond active", "button_diamond inactive")
         self.assertEqual(convert_layout(inactive).start_press_sources, ("b12",))
 
-    def test_shared_hat_source_excluded_and_experimental_paddle_has_one_output(self):
+    def test_shared_hat_source_excluded_and_pulsed_paddle_has_one_output(self):
         dpad = (
             '"group" { "id" "45" "mode" "dpad" "inputs" { '
             '"dpad_north" { "activators" { "Full_Press" { "bindings" { '
@@ -245,7 +245,7 @@ class OfflineBackendCase(TestCase):
         return [call.args[1] for call in self.send.call_args_list]
 
 
-class HajimiExperimentTests(OfflineBackendCase):
+class HajimiLauncherTests(OfflineBackendCase):
     IGNORE = "SDL_GAMECONTROLLER_IGNORE_DEVICES"
     CONFIG = "SDL_GAMECONTROLLERCONFIG"
 
@@ -257,7 +257,7 @@ class HajimiExperimentTests(OfflineBackendCase):
 
         super().setUp()
         self.EXE = str(Path(self.service._settings_path).parent / "模拟启动器" / "HajimiMod.exe")
-        start(patch("core.hajimi_experiment.HAJIMI_EXE", self.EXE))
+        start(patch("core.hajimi_launcher.HAJIMI_EXE", self.EXE))
         self.spawn = start(patch("subprocess.Popen"))
         self.spawn.return_value.poll.return_value = None
         self.spawn.return_value.pid = 12345
@@ -265,16 +265,16 @@ class HajimiExperimentTests(OfflineBackendCase):
         self.vdf(GAME).write_text(triton_vdf(), encoding="utf-8")
         self.service._settings.selected_schemes = {GAME: SCHEME, "123": "workshop:456"}
         self.service._settings.proxy_pool_app_ids = [SLOT, "550"]
-        self.running = start(patch("core.hajimi_experiment._running_target", return_value=""))
+        self.running = start(patch("core.hajimi_launcher._running_target", return_value=""))
         # pathlib 在部分 Python 版本上也使用 os.path.isfile，只有启动器需要模拟。
         real_isfile = os.path.isfile
         self.launcher_exists = True
-        self.exists = start(patch("core.hajimi_experiment.os.path.isfile", side_effect=(
+        self.exists = start(patch("core.hajimi_launcher.os.path.isfile", side_effect=(
             lambda path: self.launcher_exists if str(path) == self.EXE else real_isfile(path)
         )))
 
-    def launch(self, expected):
-        result = self.service.launch_hajimi_lan_experiment()
+    def launch(self, expected, *, start_press=False):
+        result = self.service.launch_hajimi_lan_experiment(start_press=start_press)
         self.assertIsInstance(result, tuple)
         ok, message = result
         self.assertIs(ok, expected, message)
@@ -357,7 +357,7 @@ class HajimiExperimentTests(OfflineBackendCase):
         self.assertIn("dpup:b13", self.mapped_buttons())
         self.assertNotIn("a:b13", self.mapped_buttons())
 
-    @patch("core.hajimi_experiment.verified_pulse_library")
+    @patch("core.hajimi_launcher.verified_pulse_library")
     def test_explicit_start_press_reloads_sources_and_is_child_only(self, library):
         before = os.environ.copy()
         library.return_value = str(Path(self.EXE).with_name("SwitcherSDL3.dll"))
@@ -365,6 +365,7 @@ class HajimiExperimentTests(OfflineBackendCase):
         self.vdf(GAME).write_text(start_layout(), encoding="utf-8")
         ok, preview = self.service.preview_hajimi_layout(start_press=True)
         self.assertTrue(ok, preview)
+        self.assertNotIn("实验", preview)
         for term in ("LAN", "20 ms", "B→B", "R4→R3", "宏"):
             self.assertIn(term, preview)
         self.spawn.assert_not_called()
@@ -377,6 +378,7 @@ class HajimiExperimentTests(OfflineBackendCase):
             self.spawn.reset_mock()
             ok, message = self.service.launch_hajimi_lan_experiment(start_press=True)
             self.assertTrue(ok, message)
+            self.assertNotIn("实验", message)
             self.mapped_buttons()
             mapping = convert_layout(layout).start_press_mapping
             rules = ";".join(f"{line[:32]}:{buttons}" for line in mapping.splitlines())
@@ -392,8 +394,8 @@ class HajimiExperimentTests(OfflineBackendCase):
         self.assertEqual(self.spawn.call_args.kwargs["env"],
                          {**before, self.CONFIG: convert_layout(start_layout()).mapping})
 
-    @patch("core.hajimi_experiment.verified_pulse_library", return_value="fixture.dll")
-    def test_experiment_rejects_environment_conflicts_and_disabled_hidapi(self, library):
+    @patch("core.hajimi_launcher.verified_pulse_library", return_value="fixture.dll")
+    def test_start_press_rejects_environment_conflicts_and_disabled_hidapi(self, library):
         for env in ({"SDL3_DYNAMIC_API": "other.dll"}, {"SCS_START_PRESS": "existing"},
                     {"SDL_JOYSTICK_HIDAPI": "0"}, {"SDL_JOYSTICK_HIDAPI_STEAM": "FaLsE"},
                     {"SDL_JOYSTICK_HIDAPI": "1", "SDL_JOYSTICK_HIDAPI_STEAM": "0"}):
@@ -407,22 +409,53 @@ class HajimiExperimentTests(OfflineBackendCase):
         with patch.dict(os.environ, {"SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_HIDAPI_STEAM": "1"}):
             self.assertTrue(self.service.preview_hajimi_layout(start_press=True)[0])
 
-    @patch("core.hajimi_experiment.verified_pulse_library", side_effect=ValueError("校验失败"))
+    @patch("core.hajimi_launcher.verified_pulse_library", side_effect=ValueError("校验失败"))
     def test_pulse_fails_closed_and_static_remains_independent(self, library):
         for request in (self.service.preview_hajimi_layout, self.service.launch_hajimi_lan_experiment):
             ok, message = request(start_press=True)
             self.assertFalse(ok)
             self.assertIn("校验失败", message)
+            self.assertIn("静态映射", message)
+        self.spawn.assert_not_called()
+        library.reset_mock()
+        self.launch(True)
+        library.assert_not_called()
+        self.assertEqual(self.spawn.call_args.kwargs["env"],
+                         {**os.environ, self.CONFIG: convert_layout(triton_vdf()).mapping})
+
+    @patch("core.hajimi_launcher.verified_pulse_library")
+    def test_no_eligible_start_press_uses_static_without_pulse_dependencies(self, library):
+        self.spawn.return_value.poll.return_value = 0
+        for press in ("Full_Press", "Long_Press"):
+            with self.subTest(press=press), patch.dict(os.environ, {"SDL_JOYSTICK_HIDAPI": "0"}):
+                ordinary = triton_vdf().replace("Start_Press", press)
+                self.vdf(GAME).write_text(ordinary, encoding="utf-8")
+                self.spawn.reset_mock()
+                ok, preview = self.service.preview_hajimi_layout(start_press=True)
+                self.assertTrue(ok, preview)
+                self.assertIn("静态", preview)
+                self.spawn.assert_not_called()
+                message = self.launch(True, start_press=True)
+                self.assertIn("静态", message)
+                self.spawn.assert_called_once_with(
+                    [self.EXE], cwd=os.path.dirname(self.EXE), shell=False,
+                    env={**os.environ, self.CONFIG: convert_layout(ordinary).mapping},
+                )
+        library.assert_not_called()
+
+    @patch("core.hajimi_launcher.verified_pulse_library", return_value="fixture.dll")
+    def test_start_press_preview_does_not_pin_mode_after_layout_changes(self, library):
+        ok, preview = self.service.preview_hajimi_layout(start_press=True)
+        self.assertTrue(ok, preview)
+        self.assertIn("R4→R3", preview)
+        library.assert_called_once()
         library.reset_mock()
         ordinary = triton_vdf().replace("Start_Press", "Full_Press")
         self.vdf(GAME).write_text(ordinary, encoding="utf-8")
-        self.assertFalse(self.service.launch_hajimi_lan_experiment(start_press=True)[0])
-        self.families.return_value = frozenset({"ps"})
-        self.assertFalse(self.service.launch_hajimi_lan_experiment(start_press=True)[0])
-        self.spawn.assert_not_called()
-        self.families.return_value = frozenset()
-        self.launch(True)
+        self.assertIn("静态", self.launch(True, start_press=True))
         library.assert_not_called()
+        self.assertEqual(self.spawn.call_args.kwargs["env"],
+                         {**os.environ, self.CONFIG: convert_layout(ordinary).mapping})
 
     def test_face_buttons_replace_default_and_ignore_inactive_group(self):
         face = (
@@ -562,16 +595,24 @@ class HajimiExperimentTests(OfflineBackendCase):
         self.running.assert_not_called()
         self.spawn.assert_not_called()
 
-    def test_third_party_only_launch_does_not_need_steam_controller_layout(self):
+    @patch("core.hajimi_launcher.verified_pulse_library")
+    @patch("core.hajimi_launcher.read_current_layout")
+    def test_third_party_only_launch_does_not_need_steam_controller_layout(self, read, library):
         self.vdf(GAME).unlink()
         self.families.return_value = frozenset({"ps"})
         self.input_policy.return_value.enabled_for.return_value = False
-        ok, message = self.service.preview_hajimi_layout()
-        self.assertTrue(ok, message)
-        self.assertIn("普通启动", message)
-        self.spawn.assert_not_called()
-        self.launch(True)
-        self.assertEqual(self.spawn.call_args.kwargs["env"], os.environ)
+        self.spawn.return_value.poll.return_value = 0
+        for start_press in (True, False):
+            with self.subTest(start_press=start_press):
+                self.spawn.reset_mock()
+                ok, message = self.service.preview_hajimi_layout(start_press=start_press)
+                self.assertTrue(ok, message)
+                self.assertIn("普通启动", message)
+                self.spawn.assert_not_called()
+                self.assertIn("普通启动", self.launch(True, start_press=start_press))
+                self.assertEqual(self.spawn.call_args.kwargs["env"], os.environ)
+        read.assert_not_called()
+        library.assert_not_called()
         self.send.assert_not_called()
 
     def test_mixed_devices_keep_steam_controller_layout(self):
@@ -636,14 +677,14 @@ class HajimiExperimentTests(OfflineBackendCase):
             self.service.update_settings(launcher_compat_mode=False)
             return convert_layout(triton_vdf())
 
-        with patch("core.hajimi_experiment.read_current_layout", side_effect=read_layout) as read:
+        with patch("core.hajimi_launcher.read_current_layout", side_effect=read_layout) as read:
             self.launch(False)
             read.assert_called_once()
         self.spawn.assert_not_called()
 
     @patch("sys.frozen", True, create=True)
-    @patch("core.hajimi_experiment._get_dll_directory", return_value="bundle")
-    @patch("core.hajimi_experiment._set_dll_directory")
+    @patch("core.hajimi_launcher._get_dll_directory", return_value="bundle")
+    @patch("core.hajimi_launcher._set_dll_directory")
     def test_frozen_restores_dll_directory_after_spawn_failure(self, set_dir, get_dir):
         self.spawn.side_effect = PermissionError("access denied")
         self.launch(False)

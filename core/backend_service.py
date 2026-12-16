@@ -30,7 +30,7 @@ from core.controller_telemetry import (
     ControllerTelemetryMonitor,
     ControllerTelemetrySnapshot,
 )
-from core.hajimi_experiment import HajimiExperiment
+from core.hajimi_launcher import HajimiLauncher
 from core.launcher_compat_guard import DEFAULT_SELF_DISPATCH_WINDOW_SECONDS, LauncherCompatGuard
 from core.log_watcher import ConsoleLogWatcher, LogSnapshot
 from core.models import (
@@ -127,7 +127,7 @@ class BackendService:
 
         self._ingame_mgr = SteamInGameManager()
         self._hajimi_launch_lock = threading.Lock()
-        self._hajimi_experiment = HajimiExperiment()
+        self._hajimi_launcher = HajimiLauncher()
         self._input_route_notice = ""
         self._resume_intent: tuple[str, str] | None = None
         self._release_echo_until = 0.0
@@ -795,7 +795,7 @@ class BackendService:
             proxy_app_id=proxy_id,
             input_route_notice=self._input_route_notice,
             input_resume_pending=self._resume_intent is not None,
-            hajimi_status=self._hajimi_experiment.status,
+            hajimi_status=self._hajimi_launcher.status,
         )
 
     def _notify_subscribers(self, status: Optional[EffectiveStatus] = None) -> None:
@@ -1197,7 +1197,7 @@ class BackendService:
         return (True, f"已为《{game_name}》部署「自用SC (通用XInput)」{bak_hint}")
 
     def preview_hajimi_layout(self, *, start_press: bool = False) -> tuple[bool, str]:
-        """预览本次转换，不启动任何进程。"""
+        """预览本次转换。开启开始按压时按当前布局自动选择映射。"""
         return self._hajimi_request(preview=True, start_press=start_press)
 
     def launch_hajimi_lan_experiment(self, *, start_press: bool = False) -> tuple[bool, str]:
@@ -1238,7 +1238,7 @@ class BackendService:
                     yield
 
             third_party = bool(route.families) and route.families.isdisjoint({"steam", "remote", "unknown"})
-            result = self._hajimi_experiment.launch(
+            result = self._hajimi_launcher.launch(
                 root, loaded, preview=preview, start_press=start_press, commit_guard=commit_guard,
                 standard_notice=(route.notice or "沿用 Steam 的手柄设置。") if third_party else "",
             )

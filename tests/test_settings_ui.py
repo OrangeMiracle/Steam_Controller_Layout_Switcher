@@ -4,7 +4,7 @@ import tkinter as tk
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from core.models import AppSettings
 from ui.main_window import MainWindow
@@ -43,13 +43,17 @@ class SettingsControlTests(TestCase):
         root.update()
 
     def tearDown(self):
+        # 按钮按下和松开的动画会在本次 Tk 容器销毁后继续排队。
+        root = self.window.root
+        for timer in root.tk.splitlist(root.tk.call("after", "info")):
+            root.tk.call("after", "cancel", timer)  # Tcl 回调由所属控件随 destroy 释放
         self.assertEqual(self.errors, [])
 
     def test_both_launchers_fit_and_follow_compat_switch(self):
         w = self.window
         row = w.hajimi_experiment_row
-        buttons = (w.hajimi_launch_btn, w.hajimi_press_btn)
-        self.assertEqual([btn._text for btn in buttons], ["启动基米包", "开始按压实验启动"])
+        buttons = (w.hajimi_press_btn, w.hajimi_launch_btn)
+        self.assertEqual([btn._text for btn in buttons], ["启动基米包", "仅静态映射启动"])
         for width in (512, 580):
             w.root.geometry(f"{w.theme.dp(width)}x{w.theme.dp(349)}+0+0")
             w.root.update()
@@ -69,6 +73,33 @@ class SettingsControlTests(TestCase):
                 self.assertEqual(bool(btn.winfo_ismapped()), enabled)
         w.backend.preview_hajimi_layout.assert_not_called()
         w.backend.launch_hajimi_lan_experiment.assert_not_called()
+
+    @patch("ui.main_window.messagebox.askokcancel", return_value=True)
+    @patch("ui.main_window.threading.Thread")
+    def test_launch_buttons_preview_and_confirm_the_same_mode(self, thread, confirm):
+        w = self.window
+        w.dispatch_to_ui = lambda callback: callback()
+        thread.side_effect = lambda **kw: SimpleNamespace(start=kw["target"])
+        w.backend.preview_hajimi_layout.return_value = True, "当前方案"
+        w.backend.launch_hajimi_lan_experiment.return_value = True, "已请求启动"
+        w.backend.get_status.return_value = SimpleNamespace(hajimi_status="")
+        for button, mode in ((w.hajimi_press_btn, True), (w.hajimi_launch_btn, False)):
+            with self.subTest(mode=mode):
+                w.backend.reset_mock()
+                confirm.reset_mock()
+                title = button._text
+                for event in ("<ButtonPress-1>", "<ButtonRelease-1>"):
+                    button.event_generate(event, x=button.winfo_width() // 2,
+                                          y=button.winfo_height() // 2)
+                w.root.update()
+                options = {"start_press": True} if mode else {}
+                w.backend.preview_hajimi_layout.assert_called_once_with(**options)
+                confirm.assert_called_once()
+                self.assertEqual(confirm.call_args.args[0], title)
+                self.assertIn("当前方案", confirm.call_args.args[1])
+                self.assertNotIn("实验", "".join(confirm.call_args.args))
+                w.backend.launch_hajimi_lan_experiment.assert_called_once_with(**options)
+                self.assertEqual(button._text, title)
 
     def test_cancel_requires_valid_click_on_already_selected_steam_segment(self):
         w = self.window
@@ -102,7 +133,8 @@ class SettingsControlTests(TestCase):
     def test_runtime_controls_removed(self):
         notice = "".join(c.cget("text") for c in self.window.hajimi_experiment_row.body.winfo_children()
                          if isinstance(c, tk.Label) and c.winfo_ismapped())
-        for term in ("有线", "接收器", "蓝牙", "静态", "自动弹起", "宏"):
+        self.assertNotIn("实验", notice)
+        for term in ("有线", "接收器", "蓝牙", "静态", "开始按压", "20", "局域网"):
             self.assertIn(term, notice)
         for control in ("sw_hajimi_runtime", "hajimi_pulse_row", "hajimi_pulse_label",
                         "hajimi_pulse_plus", "hajimi_pulse_minus"):

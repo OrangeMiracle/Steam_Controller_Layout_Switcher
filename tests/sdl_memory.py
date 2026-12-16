@@ -212,7 +212,7 @@ def check(api, scenario):
 
 def run(original, test_dll):
     with tempfile.TemporaryDirectory() as tmp:
-        dll = Path(tmp) / "开始按压 实验" / "SwitcherSDL3.dll"
+        dll = Path(tmp) / "手柄 映射" / "SwitcherSDL3.dll"
         dll.parent.mkdir()
         shutil.copyfile(test_dll, dll)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(

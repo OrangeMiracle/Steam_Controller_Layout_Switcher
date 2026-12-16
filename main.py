@@ -1,4 +1,4 @@
-"""轻量级 Steam 手柄方案手动切换器 — 主程序集成入口 (main.py)。
+"""Steam 手柄方案切换器 — 主程序集成入口 (main.py)。
 
 职责：
 1. 兼容 pythonw.exe 无控制台环境：入口第一时间兜底重定向为 None 的标准流至 os.devnull。
@@ -224,7 +224,7 @@ def parse_cli_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="SteamControllerSwitcher",
         allow_abbrev=False,
-        description="轻量级 Steam 手柄方案手动切换器 (Material 3 Expressive)",
+        description="Steam 手柄方案切换器",
     )
     parser.add_argument(
         "--tray",
@@ -245,7 +245,7 @@ def parse_cli_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    """组装并运行 Steam 手柄方案手动切换器。"""
+    """组装并运行 Steam 手柄方案切换器。"""
     _ensure_safe_std_streams()
 
     raw_argv = sys.argv[1:] if argv is None else list(argv)

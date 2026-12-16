@@ -4,6 +4,10 @@
 import ast
 import hashlib
 import os
+import shutil
+import stat
+import uuid
+import zipfile
 from pathlib import Path
 
 block_cipher = None
@@ -125,6 +129,24 @@ EXCLUDES = [
     "distutils",
 ]
 
+APP = "Steam手柄方案切换器"
+root = Path(SPECPATH)
+pulse_dll = root / "native/out/SwitcherSDL3.dll"
+if not pulse_dll.is_file():
+    raise SystemExit("Missing SwitcherSDL3.dll. Run: python -B native/build_sdl.py")
+license_file = root / "native/SDL3-LICENSE.txt"
+if not license_file.is_file() or not license_file.read_bytes().strip():
+    raise SystemExit("Missing native/SDL3-LICENSE.txt")
+module = ast.parse((root / "core/hajimi_pulse.py").read_text(encoding="utf-8-sig"))
+pins = [
+    ast.literal_eval(node.value)
+    for node in module.body
+    if isinstance(node, ast.Assign)
+    and any(isinstance(t, ast.Name) and t.id == "PULSE_DLL_SHA256" for t in node.targets)
+]
+if pins != [hashlib.sha256(pulse_dll.read_bytes()).hexdigest()]:
+    raise SystemExit("SwitcherSDL3.dll SHA-256 mismatch or missing pin")
+
 a = Analysis(
     ["main.py"],
     pathex=[SPECPATH],
@@ -181,25 +203,8 @@ for table in (a.pure, a.scripts, a.binaries, a.datas, a.zipped_data):
 
 # Only admit the explicitly pinned build after checking implicit dependencies.
 # Keep the DLL as DATA to preserve its exact bytes and avoid dependency scanning.
-root = Path(SPECPATH)
-pulse_dll = root / "native/out/SwitcherSDL3.dll"
-if pulse_dll.exists():
-    license_file = root / "native/SDL3-LICENSE.txt"
-    if not license_file.is_file() or not license_file.read_bytes().strip():
-        raise SystemExit("Missing native/SDL3-LICENSE.txt")
-    module = ast.parse((root / "core/hajimi_pulse.py").read_text(encoding="utf-8-sig"))
-    pins = [
-        ast.literal_eval(node.value)
-        for node in module.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "PULSE_DLL_SHA256" for t in node.targets)
-    ]
-    if pins != [hashlib.sha256(pulse_dll.read_bytes()).hexdigest()]:
-        raise SystemExit("SwitcherSDL3.dll SHA-256 mismatch or missing pin")
-    for asset in (pulse_dll, license_file):
-        a.datas.append((os.path.join("pulse", asset.name), str(asset), "DATA"))
-else:
-    print("No native/out/SwitcherSDL3.dll found. Building without pulse support.")
+for asset in (pulse_dll, license_file):
+    a.datas.append((os.path.join("pulse", asset.name), str(asset), "DATA"))
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
@@ -208,7 +213,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="Steam手柄方案切换器",
+    name=APP,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -222,6 +227,24 @@ exe = EXE(
     icon=os.path.join(SPECPATH, "assets", "app_icon.ico"),
 )
 
+def reject_link(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (path.is_symlink()
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+        raise SystemExit(f"Refusing to publish through a link: {path}")
+
+
+# Collect into a fresh sibling so PyInstaller never deletes a user's settings.
+output = Path(DISTPATH)
+reject_link(output)
+target = output / APP
+reject_link(target)
+token = uuid.uuid4().hex
+stage = output / (".stage-" + token)
 coll = COLLECT(
     exe,
     a.binaries,
@@ -229,5 +252,32 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="Steam手柄方案切换器",
+    name=stage.name,
 )
+
+# Archive only the freshly collected files, before carrying local settings forward.
+pulse = stage / "_internal" / "pulse"
+if hashlib.sha256((pulse / pulse_dll.name).read_bytes()).hexdigest() != pins[0]:
+    raise SystemExit("Packaged SwitcherSDL3.dll SHA-256 mismatch")
+if (pulse / license_file.name).read_bytes() != license_file.read_bytes():
+    raise SystemExit("Packaged SDL license mismatch")
+archive = stage.with_suffix(".zip")
+with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as package:
+    for item in sorted(stage.rglob("*")):
+        if item.is_file():
+            if item.name.casefold() == "settings.json":
+                raise SystemExit("Unexpected settings.json in distribution")
+            package.write(item, Path(APP) / item.relative_to(stage))
+
+if target.exists():
+    for item in stage.rglob("*"):
+        destination = target / item.relative_to(stage)
+        reject_link(destination)
+        if destination.exists() and destination.is_dir() != item.is_dir():
+            raise SystemExit(f"File/directory conflict: {destination}")
+    # Preserve settings and other user-created files. No stale files enter the ZIP.
+    shutil.copytree(stage, target, dirs_exist_ok=True)
+    shutil.rmtree(stage)
+else:
+    stage.rename(target)
+archive.replace(output / (APP + ".zip"))

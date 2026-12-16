@@ -18,7 +18,7 @@ def profile(title="自用SC"):
     )
 
 
-class HajimiExperimentUiTests(TestCase):
+class HajimiLauncherUiTests(TestCase):
     def setUp(self):
         w = self.window = MainWindow.__new__(MainWindow)
         w.root = Mock()
@@ -74,8 +74,11 @@ class HajimiExperimentUiTests(TestCase):
         w._on_launch_hajimi_experiment(start_press=True)
         w.backend.preview_hajimi_layout.assert_called_once_with(start_press=True)
         self.assertEqual(self.confirm.call_args.kwargs["default"], "cancel")
-        for term in ("LAN", "20", "SDL3_DYNAMIC_API", "宏"):
-            self.assertIn(term, self.confirm.call_args.args[1])
+        title, warning = self.confirm.call_args.args
+        self.assertEqual(title, "启动基米包")
+        self.assertIn("LAN", warning)
+        self.assertIn("「蓝牙新方案」L4→Y R4→A", warning)
+        self.assertNotIn("实验", warning)
         w.backend.launch_hajimi_lan_experiment.assert_not_called()
         pending = []
         self.thread.side_effect = lambda **kw: SimpleNamespace(start=lambda: pending.append(kw["target"]))

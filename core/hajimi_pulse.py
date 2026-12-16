@@ -1,4 +1,4 @@
-"""只读核验随切换器分发的 SDL3 实验库，不在当前进程中加载它。"""
+"""只读核验随切换器分发的 SDL3 库，不在当前进程中加载它。"""
 
 from __future__ import annotations
 
@@ -21,19 +21,19 @@ def verified_pulse_library() -> str:
         folder = base / "native" / "out"
     library = folder / "SwitcherSDL3.dll"
     if not library.is_absolute() or not library.is_file():
-        raise ValueError("缺少随附的 SwitcherSDL3.dll，请使用完整安装包或选择静态映射。")
+        raise ValueError("缺少随附的 SwitcherSDL3.dll，请使用完整安装包。")
     if library.resolve(strict=True) != library:
-        raise ValueError("实验库路径被重定向，请使用原始安装目录。")
+        raise ValueError("SwitcherSDL3.dll 路径被重定向，请使用原始安装目录。")
     # 上游 SDL 3.4.18 在 Windows 用 GetEnvironmentVariableA / LoadLibraryA，
     # 且把逗号视为其他候选库的分隔符，不能让路径截断或被替换。
     path = str(library)
     encoded = path.encode("mbcs", errors="replace")
     if "," in path or len(encoded) >= 260 or encoded.decode("mbcs", errors="replace") != path:
-        raise ValueError("SDL3 无法可靠读取实验库路径，请将切换器移至较短且不含逗号的英文目录。")
+        raise ValueError("无法可靠读取 SwitcherSDL3.dll 路径，请将切换器移至较短且不含逗号的英文目录。")
     with library.open("rb") as stream:
         digest = file_digest(stream, "sha256").hexdigest()
     if digest != PULSE_DLL_SHA256:
-        raise ValueError("SwitcherSDL3.dll 的 SHA-256 校验失败，请使用完整安装包或选择静态映射。")
+        raise ValueError("SwitcherSDL3.dll 的 SHA-256 校验失败，请使用完整安装包。")
     return path
 
 

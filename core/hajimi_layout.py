@@ -10,7 +10,7 @@ from core.vdf_converter import (
     SIAPI_ACTION_TO_XINPUT, VdfNode, _find_child_node, _find_child_str, parse_vdf_ordered_tree,
 )
 
-STATIC_LIMITS = "切换器无法让按键自动弹起或执行宏。"
+STATIC_LIMITS = "静态映射不支持自动弹起或宏。"
 
 # Steam 的输入名描述物理位置。原始按钮编号只由设备描述提供。
 _PADDLES = {
@@ -65,20 +65,27 @@ class LayoutConversion:
     start_press_mapping: str = ""
 
     @property
+    def supports_start_press(self) -> bool:
+        return bool(self.start_presses and self.start_press_mapping)
+
+    @property
     def start_press_sources(self) -> tuple[str, ...]:
         return tuple(raw for raw, _ in self.start_presses)
 
     def start_press_notice(self) -> str:
         buttons = "、".join(label for _, label in self.start_presses)
         return (
-            f"仅限局域网（LAN）。「开始按压」{buttons}，每次按下输出一次，约 20 ms 后自动弹起。"
-            "需要游戏采用随附的 SDL3 库和映射，无法保证生效。不支持定时宏。"
+            f"「开始按压」{buttons}，每次按下输出一次，约 20 ms 后自动弹起，按住不连发。"
+            "仅限局域网（LAN），需游戏加载随附的 SDL3 库和映射。不支持定时宏。"
         )
 
     def summary(self, *, start_press: bool = False) -> str:
-        kind = "SDL 开始按压实验" if start_press else "静态 SDL 映射"
-        limits = self.start_press_notice() if start_press else STATIC_LIMITS
-        if not start_press and self.start_presses:
+        use_start_press = start_press and self.supports_start_press
+        kind = "SDL 开始按压映射" if use_start_press else "静态 SDL 映射"
+        limits = self.start_press_notice() if use_start_press else STATIC_LIMITS
+        if start_press and not use_start_press:
+            limits = "没有可用的单键「开始按压」，本次自动使用静态映射。"
+        elif not start_press and self.start_presses:
             buttons = "、".join(label for _, label in self.start_presses)
             limits += f"\n{buttons} 的瞬发按普通按压映射，松开实体键时释放。"
         return "\n".join((
@@ -309,7 +316,7 @@ def convert_layout(text: str) -> LayoutConversion:
             warnings.append(f"{len(keys)} 项{note}未转换，保留基本操作。")
     mapping = render_sdl_mappings(bindings)
     starts.sort(key=lambda entry: int(entry[0][1:]))
-    # 原始背键别名仅供普通映射使用。实验中 R4 等只输出其绑定目标。
+    # 原始背键别名仅供普通映射使用。启用开始按压的 R4 等按键只输出其绑定目标。
     pulsed = {raw for raw, _ in starts}
     pulse_mapping = render_sdl_mappings(
         (target, raw) for target, raw in bindings
