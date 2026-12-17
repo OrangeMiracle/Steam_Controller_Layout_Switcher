@@ -3,11 +3,27 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
-from core.steam_scanner import SteamScanner
+from core.models import AppSettings
+from core.steam_scanner import SteamScanner, detect_active_account_id
 
 
 GAME = "2622380"
+
+
+class AccountDetectionTests(TestCase):
+    @patch("core.steam_scanner.winreg.OpenKey", side_effect=FileNotFoundError)
+    def test_neutral_fallback_yields_to_local_account(self, open_key):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "steam.exe").touch()
+            self.assertEqual(AppSettings().account_id, "0")
+            self.assertEqual(detect_active_account_id(folder), "0")
+            self.assertEqual(SteamScanner(folder).account_id, "0")
+            (root / "userdata" / "123").mkdir(parents=True)
+            self.assertEqual(detect_active_account_id(folder), "123")
+            self.assertEqual(SteamScanner(folder, "0").account_id, "123")
 
 
 class SchemeSourceTests(TestCase):
