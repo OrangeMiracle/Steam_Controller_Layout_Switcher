@@ -256,8 +256,12 @@ class HajimiLauncherTests(OfflineBackendCase):
             return result
 
         super().setUp()
-        self.EXE = str(Path(self.service._settings_path).parent / "模拟启动器" / "HajimiMod.exe")
-        start(patch("core.hajimi_launcher.HAJIMI_EXE", self.EXE))
+        self.settings_path = Path(self.service._settings_path)
+        exe = self.settings_path.parent / "模拟 启动器" / "HajimiMod.exe"
+        exe.parent.mkdir()
+        exe.touch()
+        self.EXE = str(exe)
+        self.service._settings.hajimi_exe_path = self.EXE
         self.spawn = start(patch("subprocess.Popen"))
         self.spawn.return_value.poll.return_value = None
         self.spawn.return_value.pid = 12345
@@ -266,12 +270,14 @@ class HajimiLauncherTests(OfflineBackendCase):
         self.service._settings.selected_schemes = {GAME: SCHEME, "123": "workshop:456"}
         self.service._settings.proxy_pool_app_ids = [SLOT, "550"]
         self.running = start(patch("core.hajimi_launcher._running_target", return_value=""))
-        # pathlib 在部分 Python 版本上也使用 os.path.isfile，只有启动器需要模拟。
-        real_isfile = os.path.isfile
-        self.launcher_exists = True
-        self.exists = start(patch("core.hajimi_launcher.os.path.isfile", side_effect=(
-            lambda path: self.launcher_exists if str(path) == self.EXE else real_isfile(path)
-        )))
+
+    def reload_settings(self):
+        with (
+            patch("core.backend_service.detect_steam_root", return_value=str(self.settings_path.parent)),
+            patch("core.backend_service.detect_active_account_id", return_value="1"),
+        ):
+            self.service._settings = self.service._load_settings_from_disk()
+        return self.service.get_settings()
 
     def launch(self, expected, *, start_press=False):
         result = self.service.launch_hajimi_lan_experiment(start_press=start_press)
@@ -281,6 +287,73 @@ class HajimiLauncherTests(OfflineBackendCase):
         self.assertIsInstance(message, str)
         self.assertTrue(message.strip())
         return message
+
+    def test_legacy_settings_require_explicit_launcher_selection(self):
+        self.assertEqual(AppSettings().hajimi_exe_path, "")
+        self.settings_path.write_text('{"launcher_compat_mode":true}', encoding="utf-8")
+        self.assertEqual(self.reload_settings().hajimi_exe_path, "")
+        self.assertFalse(self.service.preview_hajimi_layout()[0])
+        self.launch(False)
+        self.running.assert_not_called()
+        self.spawn.assert_not_called()
+
+    @patch("core.hajimi_launcher.verified_pulse_library", return_value="fixture.dll")
+    def test_custom_path_persists_and_launches_both_modes(self, library):
+        exe = self.settings_path.parent / "基米 包" / "新 启动器.EXE"
+        exe.parent.mkdir()
+        exe.touch()
+        updated = self.service.update_settings(hajimi_exe_path=exe.as_posix())
+        self.assertEqual(updated.hajimi_exe_path, str(exe))
+        self.assertEqual(self.reload_settings().hajimi_exe_path, str(exe))
+        self.vdf(GAME).write_text(start_layout(), encoding="utf-8")
+        self.spawn.return_value.poll.return_value = 0
+        for press in (False, True):
+            with self.subTest(start_press=press):
+                ok, detail = self.service.preview_hajimi_layout(start_press=press)
+                self.assertTrue(ok, detail)
+                self.assertIn(str(exe), detail)
+                self.spawn.assert_not_called()
+                self.launch(True, start_press=press)
+                self.spawn.assert_called_once()
+                args, kwargs = self.spawn.call_args
+                self.assertEqual(args, ([str(exe)],))
+                self.assertEqual(kwargs["cwd"], str(exe.parent))
+                self.assertIs(kwargs["shell"], False)
+                self.assertEqual("SCS_START_PRESS" in kwargs["env"], press)
+                self.running.assert_called_with(exe.name)
+                self.spawn.reset_mock()
+
+    def test_invalid_selection_and_save_failure_keep_previous_path(self):
+        self.service.update_settings(hajimi_exe_path=self.EXE)
+        before = self.settings_path.read_bytes()
+        folder = self.settings_path.parent / "目录.exe"
+        folder.mkdir()
+        wrong = folder / "启动器.exe.bat"
+        wrong.touch()
+        for path in ("", "relative.exe", str(folder), str(wrong), str(folder / "missing.exe")):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.service.update_settings(hajimi_exe_path=path)
+        self.assertEqual(self.service.get_settings().hajimi_exe_path, self.EXE)
+        other = folder / "other.exe"
+        other.touch()
+        with patch("core.backend_service.os.replace", side_effect=PermissionError), self.assertRaises(OSError):
+            self.service.update_settings(hajimi_exe_path=str(other))
+        self.assertEqual(self.service.get_settings().hajimi_exe_path, self.EXE)
+        self.assertEqual(self.settings_path.read_bytes(), before)
+        self.spawn.assert_not_called()
+
+    def test_path_change_during_layout_read_cancels_launch(self):
+        other = self.settings_path.parent / "other.exe"
+        other.touch()
+
+        def read_layout(*args):
+            self.service.update_settings(hajimi_exe_path=str(other))
+            return convert_layout(triton_vdf())
+
+        with patch("core.hajimi_launcher.read_current_layout", side_effect=read_layout) as read:
+            self.launch(False)
+            read.assert_called_once()
+        self.spawn.assert_not_called()
 
     def test_only_explicit_launch_with_compat_enabled(self):
         before = os.environ.copy()
@@ -608,9 +681,12 @@ class HajimiLauncherTests(OfflineBackendCase):
                 ok, message = self.service.preview_hajimi_layout(start_press=start_press)
                 self.assertTrue(ok, message)
                 self.assertIn("普通启动", message)
+                self.assertIn(self.EXE, message)
                 self.spawn.assert_not_called()
                 self.assertIn("普通启动", self.launch(True, start_press=start_press))
-                self.assertEqual(self.spawn.call_args.kwargs["env"], os.environ)
+                self.spawn.assert_called_once_with(
+                    [self.EXE], cwd=os.path.dirname(self.EXE), shell=False, env=os.environ,
+                )
         read.assert_not_called()
         library.assert_not_called()
         self.send.assert_not_called()
@@ -634,6 +710,7 @@ class HajimiLauncherTests(OfflineBackendCase):
             ):
                 path.write_text(json.dumps({
                     "steam_root": root, "account_id": "1", "launcher_compat_mode": True,
+                    "hajimi_exe_path": self.EXE,
                     "hajimi_runtime_enabled": True, "hajimi_pulse_ms": duration,
                     "selected_schemes": {"123": "workshop:456"},
                 }), encoding="utf-8")
@@ -692,10 +769,13 @@ class HajimiLauncherTests(OfflineBackendCase):
         self.assertEqual(set_dir.call_args_list, [call(None), call("bundle")])
 
     def test_running_process_missing_file_and_errors(self):
-        self.launcher_exists = False
+        self.service.update_settings(hajimi_exe_path=self.EXE)
+        Path(self.EXE).unlink()
+        self.assertEqual(self.reload_settings().hajimi_exe_path, self.EXE)
+        self.assertFalse(self.service.preview_hajimi_layout()[0])
         self.launch(False)
-        self.exists.assert_any_call(self.EXE)
-        self.launcher_exists = True
+        self.spawn.assert_not_called()
+        Path(self.EXE).touch()
         for name in ("HajimiMod.exe", "NightreignModLauncher.exe", "nightreign.exe"):
             with self.subTest(name=name):
                 self.running.return_value = name

@@ -21,7 +21,7 @@ import subprocess
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from typing import Any, Callable, Optional
 
 from ui.m3_theme import (
@@ -1702,8 +1702,42 @@ class MainWindow:
         self.hajimi_status_label = status_lbl
         self._sync_hajimi_status(getattr(self, "_status", None))
 
-        self.hajimi_press_btn = M3Button(
+        path_lbl = tk.Label(
             row.body,
+            font=self.theme.body_small,
+            fg=M3Colors.ON_SURFACE_VARIANT,
+            bg=M3Colors.SURFACE_CONTAINER,
+            anchor="w",
+            justify="left",
+            wraplength=self.theme.dp(340),
+        )
+        path_lbl.grid(row=3, column=0, sticky="ew", pady=(self.theme.dp(8), 0))
+        row.body.bind(
+            "<Configure>",
+            lambda e, lbl=path_lbl: lbl.configure(wraplength=max(160, e.width - 4)),
+            add="+",
+        )
+        self.hajimi_path_label = path_lbl
+        self._sync_hajimi_path_label()
+
+        actions = tk.Frame(row.body, bg=M3Colors.SURFACE_CONTAINER)
+        actions.grid(row=4, column=0, sticky="e", pady=(self.theme.dp(8), 0))
+        self.hajimi_actions_row = actions
+
+        self.hajimi_path_btn = M3Button(
+            actions,
+            self.theme,
+            text="选择路径",
+            icon="folder",
+            variant="outlined",
+            size="sm",
+            command=self._on_choose_hajimi_path,
+            parent_bg=M3Colors.SURFACE_CONTAINER,
+        )
+        self.hajimi_path_btn.grid(row=0, column=0, padx=(0, self.theme.dp(8)))
+
+        self.hajimi_press_btn = M3Button(
+            actions,
             self.theme,
             text="启动基米包",
             icon="bolt",
@@ -1712,7 +1746,7 @@ class MainWindow:
             command=lambda: self._on_launch_hajimi_experiment(start_press=True),
             parent_bg=M3Colors.SURFACE_CONTAINER,
         )
-        self.hajimi_press_btn.grid(row=3, column=0, sticky="e", pady=(self.theme.dp(8), 0))
+        self.hajimi_press_btn.grid(row=0, column=1)
 
         self.hajimi_launch_btn = M3Button(
             row.body,
@@ -1724,7 +1758,7 @@ class MainWindow:
             command=self._on_launch_hajimi_experiment,
             parent_bg=M3Colors.SURFACE_CONTAINER,
         )
-        self.hajimi_launch_btn.grid(row=4, column=0, sticky="e", pady=(self.theme.dp(8), 0))
+        self.hajimi_launch_btn.grid(row=5, column=0, sticky="e", pady=(self.theme.dp(8), 0))
 
         self._sync_hajimi_experiment_visibility()
 
@@ -1759,6 +1793,52 @@ class MainWindow:
             return
         self._sync_hajimi_status(status)
 
+    @staticmethod
+    def _shorten_hajimi_path(path: str, limit: int = 46) -> str:
+        if len(path) <= limit:
+            return path
+        return f"{path[:3]}…{path[-(limit - 4):]}"
+
+    def _sync_hajimi_path_label(self) -> None:
+        label = getattr(self, "hajimi_path_label", None)
+        if label is None:
+            return
+        path = getattr(self._settings, "hajimi_exe_path", "")
+        if isinstance(path, str) and path.strip():
+            label.configure(text=f"当前路径：{self._shorten_hajimi_path(path.strip())}")
+        else:
+            label.configure(text="尚未选择路径，请先选择 HajimiMod.exe")
+
+    def _on_choose_hajimi_path(self) -> None:
+        if getattr(self, "_hajimi_launch_busy", False) or self._closed or not self._hajimi_experiment_enabled():
+            return
+        current = getattr(self._settings, "hajimi_exe_path", "")
+        folder = os.path.dirname(current) if isinstance(current, str) and current else ""
+        while folder and not os.path.isdir(folder):
+            parent = os.path.dirname(folder)
+            folder = "" if parent == folder else parent
+        options: dict[str, Any] = {
+            "parent": self.root,
+            "title": "选择 HajimiMod.exe",
+            "filetypes": [("可执行文件", "*.exe")],
+        }
+        if folder:
+            options["initialdir"] = folder
+        try:
+            path = filedialog.askopenfilename(**options)
+        except Exception as exc:
+            self._show_hajimi_error("无法打开文件选择框", str(exc))
+            return
+        if not path or self._closed or getattr(self, "_hajimi_launch_busy", False):
+            return
+        try:
+            self._settings = self.backend.update_settings(hajimi_exe_path=os.path.normpath(path))
+        except Exception as exc:
+            self._show_hajimi_error("保存基米包路径失败", str(exc))
+            return
+        self._sync_hajimi_path_label()
+        self.snackbar.show("已保存基米包路径，未启动", level="success")
+
     def _on_launch_hajimi_experiment(self, start_press: bool = False) -> None:
         if getattr(self, "_hajimi_launch_busy", False):
             return
@@ -1783,7 +1863,7 @@ class MainWindow:
         self._set_hajimi_launch_disabled(busy)
 
     def _set_hajimi_launch_disabled(self, disabled: bool) -> None:
-        for name in ("hajimi_launch_btn", "hajimi_press_btn"):
+        for name in ("hajimi_launch_btn", "hajimi_press_btn", "hajimi_path_btn"):
             button = getattr(self, name, None)
             if button is not None:
                 button.configure_button(disabled=disabled)

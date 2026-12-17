@@ -30,7 +30,7 @@ from core.controller_telemetry import (
     ControllerTelemetryMonitor,
     ControllerTelemetrySnapshot,
 )
-from core.hajimi_launcher import HajimiLauncher
+from core.hajimi_launcher import HajimiLauncher, validate_hajimi_exe
 from core.launcher_compat_guard import DEFAULT_SELF_DISPATCH_WINDOW_SECONDS, LauncherCompatGuard
 from core.log_watcher import ConsoleLogWatcher, LogSnapshot
 from core.models import (
@@ -334,7 +334,7 @@ class BackendService:
 
     def _load_settings_from_disk(self) -> AppSettings:
         default_root = detect_steam_root(fallback=r"F:\Steam")
-        default_acc = detect_active_account_id(default_root, fallback="379432642")
+        default_acc = detect_active_account_id(default_root, fallback="0")
         defaults = AppSettings(steam_root=default_root, account_id=default_acc)
 
         if not os.path.isfile(self._settings_path):
@@ -415,6 +415,8 @@ class BackendService:
             if healed:
                 self._settings_dirty = True
 
+            # 暂时不可用的磁盘也保留原路径，文件存在性在用户操作时检查。
+            exe_path = raw.get("hajimi_exe_path", "")
             return AppSettings(
                 control_mode=mode,
                 selected_app_id=selected_app_id,
@@ -437,28 +439,32 @@ class BackendService:
                 launcher_compat_mode=bool(
                     raw.get("launcher_compat_mode", defaults.launcher_compat_mode)
                 ),
+                hajimi_exe_path=exe_path if isinstance(exe_path, str) else "",
             )
         except (OSError, ValueError, TypeError):
             return defaults
 
-    def _save_settings_locked(self) -> None:
-        data = dataclasses.asdict(self._settings)
+    def _save_settings_locked(self, *, pending: Optional[AppSettings] = None) -> None:
+        """后台保存沿用容错策略；显式传入待提交设置时，写盘失败须通知调用者。"""
+        data = dataclasses.asdict(pending if pending is not None else self._settings)
         parent = os.path.dirname(self._settings_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         tmp_path = f"{self._settings_path}.tmp_{os.getpid()}_{threading.get_ident()}"
         try:
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
                 f.write("\n")
             os.replace(tmp_path, self._settings_path)
             self._settings_dirty = False
-        except OSError:
+        except (OSError, UnicodeError) as exc:
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
+            if pending is not None:
+                raise OSError(f"无法保存设置到 {self._settings_path}，原设置未更改。{exc}") from exc
 
     def _restore_existing_proxy_markers_from_disk(self) -> None:
         """从磁盘已存在的 .sc_proxy_marker 恢复代理槽位与逻辑游戏的归属关系，使首帧日志还原无缝衔接。"""
@@ -1228,6 +1234,7 @@ class BackendService:
                 loaded = snapshot.effective_vdf_path if snapshot.effective_app_id == "2622380" else ""
                 route = self._input_route("2622380")
                 root = self._scanner.config_root_dir
+                exe_path = self._settings.hajimi_exe_path
 
             @contextmanager
             def commit_guard():
@@ -1235,11 +1242,14 @@ class BackendService:
                 with self._control_lock, self._lock:
                     if blocker := self._hajimi_blocker():
                         raise RuntimeError(blocker)
+                    if exe_path != self._settings.hajimi_exe_path:
+                        raise RuntimeError("基米包启动器路径已更改，请重新确认后启动。")
                     yield
 
             third_party = bool(route.families) and route.families.isdisjoint({"steam", "remote", "unknown"})
             result = self._hajimi_launcher.launch(
-                root, loaded, preview=preview, start_press=start_press, commit_guard=commit_guard,
+                root, loaded, exe_path=exe_path, preview=preview, start_press=start_press,
+                commit_guard=commit_guard,
                 standard_notice=(route.notice or "沿用 Steam 的手柄设置。") if third_party else "",
             )
             if result[0] and not preview:
@@ -1255,39 +1265,32 @@ class BackendService:
         release_on_exit: Optional[bool] = None,
         minimize_to_tray_on_close: Optional[bool] = None,
         launcher_compat_mode: Optional[bool] = None,
+        hajimi_exe_path: Optional[str] = None,
     ) -> AppSettings:
         """线程安全更新用户偏好设置并持久化到 settings.json，实时热联动游戏中状态与基米包兼容守护。"""
-        ingame_toggled = False
-        compat_toggled_val: Optional[bool] = None
+        if hajimi_exe_path is not None:
+            hajimi_exe_path = validate_hajimi_exe(hajimi_exe_path)
+        compat_toggled_val = None if launcher_compat_mode is None else bool(launcher_compat_mode)
         with self._lock:
-            if (
-                auto_set_ingame_status is not None
-                and bool(auto_set_ingame_status) != self._settings.auto_set_ingame_status
-            ):
-                self._settings.auto_set_ingame_status = bool(auto_set_ingame_status)
-                ingame_toggled = True
-                self._settings_dirty = True
-
+            # 选择启动器时，磁盘提交成功后才替换内存中的设置并应用联动。
+            settings = dataclasses.replace(self._settings)
+            if auto_set_ingame_status is not None:
+                settings.auto_set_ingame_status = bool(auto_set_ingame_status)
+            ingame_toggled = settings.auto_set_ingame_status != self._settings.auto_set_ingame_status
             if release_on_exit is not None:
-                self._settings.release_on_exit = bool(release_on_exit)
-                self._settings_dirty = True
-
+                settings.release_on_exit = bool(release_on_exit)
             if minimize_to_tray_on_close is not None:
-                self._settings.minimize_to_tray_on_close = bool(
-                    minimize_to_tray_on_close
-                )
+                settings.minimize_to_tray_on_close = bool(minimize_to_tray_on_close)
+            if compat_toggled_val is not None:
+                settings.launcher_compat_mode = compat_toggled_val
+            if hajimi_exe_path is not None:
+                settings.hajimi_exe_path = hajimi_exe_path
+                self._save_settings_locked(pending=settings)
+                self._settings = settings
+            else:
+                self._settings = settings
                 self._settings_dirty = True
-
-            if launcher_compat_mode is not None:
-                new_compat = bool(launcher_compat_mode)
-                if new_compat != self._settings.launcher_compat_mode:
-                    self._settings.launcher_compat_mode = new_compat
-                    compat_toggled_val = new_compat
-                    self._settings_dirty = True
-                else:
-                    compat_toggled_val = new_compat
-
-            self._save_settings_locked()
+                self._save_settings_locked()
             if ingame_toggled:
                 self._sync_ingame_locked()
             updated = dataclasses.replace(

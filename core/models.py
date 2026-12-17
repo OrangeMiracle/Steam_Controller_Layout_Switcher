@@ -101,7 +101,8 @@ class AppSettings:
     release_on_exit: bool = True             # 退出时自动交还给 Steam 控制 (forceinputappid/0)
     minimize_to_tray_on_close: bool = True   # 关闭面板时最小化到系统托盘
     steam_root: str = r"F:\Steam"
-    account_id: str = "379432642"
+    account_id: str = "0"
     selected_schemes: dict[str, str] = field(default_factory=dict)  # v1.2: {app_id: scheme_id}
     proxy_pool_app_ids: list[str] = field(default_factory=list)     # v1.2: 预注册的 10 个空闲自有代理槽位 AppID
     launcher_compat_mode: bool = True                               # v1.3: 「基米包手柄方案兼容」独立守护开关（默认开启）
+    hajimi_exe_path: str = ""                                      # 用户选择的基米包启动器绝对路径

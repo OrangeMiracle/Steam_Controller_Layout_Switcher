@@ -6,15 +6,31 @@ import ctypes
 import os
 import subprocess
 import sys
-from ctypes import wintypes
 from contextlib import nullcontext
+from ctypes import wintypes
+from pathlib import Path
 
 from core.hajimi_layout import STATIC_LIMITS
 from core.hajimi_pulse import render_start_press, verified_pulse_library
 from core.hajimi_source import read_current_layout
 
-HAJIMI_EXE = r"E:\a风林月影\黑夜君临MOD\哈基米整合包-黑夜永不结束\HajimiMod.exe"
 _TARGETS = {"hajimimod.exe", "nightreignmodlauncher.exe", "nightreign.exe"}
+
+
+def validate_hajimi_exe(path: str) -> str:
+    """保存和每次预览、启动时都校验，避免从当前目录或 PATH 查找程序。"""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("请先点击「选择路径」，选择基米包启动器（.exe）。")
+    path = path.strip()
+    if path.startswith('"') and path.endswith('"'):
+        path = path[1:-1]
+    candidate = Path(path)
+    if not candidate.is_absolute() or candidate.suffix.casefold() != ".exe":
+        raise ValueError("请点击「选择路径」，指定基米包启动器的 .exe 绝对路径。")
+    path = os.path.normpath(path)
+    if not os.path.isfile(path):
+        raise ValueError(f"找不到基米包启动器，请点击「选择路径」重新选择。\n{path}")
+    return path
 
 
 class _ProcessEntry(ctypes.Structure):
@@ -32,8 +48,9 @@ class _ProcessEntry(ctypes.Structure):
     ]
 
 
-def _running_target() -> str:
+def _running_target(launcher_name: str) -> str:
     """只检查进程名，不打开或干预任何游戏进程。"""
+    targets = _TARGETS | {launcher_name.casefold()}
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     snapshot = kernel.CreateToolhelp32Snapshot
     snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
@@ -50,7 +67,7 @@ def _running_target() -> str:
     try:
         step = kernel.Process32FirstW
         while step(handle, ctypes.byref(entry)):
-            if entry.szExeFile.casefold() in _TARGETS:
+            if entry.szExeFile.casefold() in targets:
                 return entry.szExeFile
             step = kernel.Process32NextW
         error = ctypes.get_last_error()
@@ -113,36 +130,38 @@ class HajimiLauncher:
         self._launcher: subprocess.Popen | None = None
         self.status = ""
 
-    def _spawn(self, env: dict[str, str]) -> None:
+    def _spawn(self, exe_path: str, env: dict[str, str]) -> None:
         # 避免外部启动器继承 PyInstaller 设置的 DLL 搜索路径。
         previous = _get_dll_directory() if getattr(sys, "frozen", False) else None
         if previous:
             _set_dll_directory(None)
         try:
             self._launcher = subprocess.Popen(
-                [HAJIMI_EXE], cwd=os.path.dirname(HAJIMI_EXE), env=env, shell=False
+                [exe_path], cwd=os.path.dirname(exe_path), env=env, shell=False
             )
         finally:
             if previous:
                 _set_dll_directory(previous)
 
     def launch(
-        self, config_root: str, loaded: str = "", *, preview: bool = False,
+        self, config_root: str, loaded: str = "", *, exe_path: str, preview: bool = False,
         start_press: bool = False, standard_notice: str = "", commit_guard=nullcontext,
     ) -> tuple[bool, str]:
         try:
             if self._launcher is not None and self._launcher.poll() is None:
                 return False, "基米包启动器已在运行，请先退出再试。"
-            if not os.path.isfile(HAJIMI_EXE):
-                return False, f"找不到基米包启动器 {HAJIMI_EXE}"
-            running = _running_target()
+            exe_path = validate_hajimi_exe(exe_path)
+            running = _running_target(os.path.basename(exe_path))
             if running:
                 return False, f"{running} 已在运行，请先退出启动器和游戏再试。"
 
             env = os.environ.copy()
             if standard_notice:
                 if preview:
-                    return True, f"{standard_notice}\n仅检测到第三方手柄，本次普通启动，不添加 SDL 手柄映射。"
+                    return True, (
+                        f"启动器：{exe_path}\n{standard_notice}\n"
+                        "仅检测到第三方手柄，本次普通启动，不添加 SDL 手柄映射。"
+                    )
                 message = "已请求普通启动，未添加 SDL 手柄映射。"
             else:
                 layout = read_current_layout(config_root, loaded)
@@ -163,9 +182,12 @@ class HajimiLauncher:
                         f"{STATIC_LIMITS}请在基米包选择局域网模式。"
                     )
                 if preview:
-                    return True, layout.summary(start_press=start_press)
+                    return True, f"启动器：{exe_path}\n{layout.summary(start_press=start_press)}"
             with commit_guard():
-                self._spawn(env)
+                try:
+                    self._spawn(exe_path, env)
+                except FileNotFoundError:
+                    return False, f"找不到基米包启动器，请点击「选择路径」重新选择。\n{exe_path}"
                 self.status = message
             return True, message
         except Exception as exc:

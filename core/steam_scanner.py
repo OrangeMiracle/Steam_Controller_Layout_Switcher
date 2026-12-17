@@ -321,7 +321,7 @@ def parse_text_vdf_dict(text: str, *, strict: bool = False) -> dict[str, Any]:
     return _parse_block()
 
 
-def detect_active_account_id(steam_root: str, fallback: str = "379432642") -> str:
+def detect_active_account_id(steam_root: str, fallback: str = "0") -> str:
     """自动探测当前机器活跃的 Steam3 AccountID (ActiveProcess 注册表 -> loginusers.vdf -> 本地配置/userdata 目录)。"""
     reg_active_uid: str = ""
     try:
@@ -927,7 +927,7 @@ class SteamScanner:
             self.account_id = req_acc
         else:
             detected_acc = detect_active_account_id(self.steam_root, fallback="")
-            self.account_id = detected_acc or req_acc or "379432642"
+            self.account_id = detected_acc or req_acc or "0"
 
         self._catalog_cache: dict[str, AppCatalogEntry] = {}
         self._catalog_loaded: bool = False
