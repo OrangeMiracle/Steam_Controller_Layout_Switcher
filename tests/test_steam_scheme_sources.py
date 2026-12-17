@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from core.models import AppSettings
 from core.steam_scanner import SteamScanner, detect_active_account_id
+from core.vdf_converter import deploy_vdf_to_proxy_slot
 
 
 GAME = "2622380"
@@ -102,6 +103,35 @@ class SchemeSourceTests(TestCase):
         self.select('"workshop" "111"')
         schemes = self.scanner.get_game_schemes(GAME, force_refresh=True)
         self.assertEqual([(s.source_type, s.title) for s in schemes], [("active", "此游戏工坊")])
+
+    @patch("core.steam_scanner.winreg.OpenKey")
+    @patch("core.steam_scanner.winreg.QueryValueEx", return_value=(1, 4))
+    def test_secondary_library_scans_and_writes_only_current_account(self, query, open_key):
+        library = self.root / "另一个 游戏库"
+        apps = library / "steamapps"
+        apps.mkdir(parents=True)
+        (apps / "appmanifest_241100.acf").write_text('"AppState" { "appid" "241100" }', encoding="utf-8")
+        (self.root / "steamapps" / "libraryfolders.vdf").write_text(
+            f'"libraryfolders" {{ "1" {{ "path" "{library.as_posix()}" }} }}',
+            encoding="utf-8",
+        )
+        configs = apps / "common" / "Steam Controller Configs"
+        config = configs / "1" / "config"
+        config.parent.mkdir(parents=True)
+        self.config.rename(config)
+        self.workshop.rename(apps / "workshop")
+        self.layout(self.current, "移库前残留")
+        other = self.config.parents[1] / "2" / "config"
+        self.layout(other / GAME / self.current.name, "其他账号")
+        scanner = SteamScanner(str(self.root))
+        self.assertEqual(Path(scanner.config_root_dir), config)
+        schemes = scanner.get_game_schemes(GAME, force_refresh=True)
+        self.assertEqual([s.title for s in schemes], ["当前", "此游戏工坊"])
+        target = deploy_vdf_to_proxy_slot(str(self.root), "1", "789", schemes[0].vdf_path)
+        self.assertEqual(Path(target), config / "789" / self.current.name)
+        self.assertTrue(Path(target).is_file())
+        self.assertFalse((self.config / "789").exists())
+        self.assertFalse((other / "789").exists())
 
     def test_uninstalled_workshop_cache_is_not_offered(self):
         (self.workshop / "appworkshop_241100.acf").write_text(

@@ -38,10 +38,11 @@ class LogSnapshot:
     last_url_cmd: str = ""
     last_forced_id: str = ""
     pending_wake: bool = False
+    last_force_via_shell: bool = False
 
 
 class ConsoleLogWatcher:
-    """后台守护线程：每 0.7s 增量解析 F:\\Steam\\logs\\console_log.txt 尾部状态。"""
+    """后台守护线程：每 0.7s 增量解析当前 Steam 目录下 logs/console_log.txt 尾部状态。"""
 
     def __init__(
         self,
@@ -51,7 +52,7 @@ class ConsoleLogWatcher:
         on_force_url_observed: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.steam_root = steam_root
-        self.log_path = os.path.join(steam_root, "logs", "console_log.txt")
+        self.log_path = os.path.join(steam_root, "logs", "console_log.txt") if steam_root else ""
         self._on_change = on_change
         self._match_id_fn = match_id_fn
         self._on_force_url_observed = on_force_url_observed
@@ -66,6 +67,7 @@ class ConsoleLogWatcher:
         self._effective_timestamp: str = ""
         self._last_url_cmd: str = ""
         self._last_forced_id: str = ""
+        self._last_force_via_shell = False
         self._pending_target_id: str = ""
         self._software_expected_id: str = ""
 
@@ -105,6 +107,7 @@ class ConsoleLogWatcher:
                 last_url_cmd=self._last_url_cmd,
                 last_forced_id=self._last_forced_id,
                 pending_wake=bool(self._pending_target_id),
+                last_force_via_shell=self._last_force_via_shell,
             )
 
     def notify_force_dispatched(self, force_id: str, app_id: str = "") -> LogSnapshot:
@@ -117,6 +120,7 @@ class ConsoleLogWatcher:
                 self._last_url_cmd = new_url
                 changed = True
             self._last_forced_id = fid
+            self._last_force_via_shell = False
             # 用户刚重新锁定后，即便外部 /0 与先前的 /0 很近也属新命令。
             if self._last_emitted_arg != fid.casefold():
                 self._last_emitted_arg = ""
@@ -243,6 +247,12 @@ class ConsoleLogWatcher:
                 if m_url:
                     url_cmd = m_url.group(1).strip()
                     forced_id = m_url.group(2).strip()
+                    # 启动器的 URL 经系统协议处理程序传入，日志有 "--" 分隔符。
+                    # 切换器直接调用 steam.exe。紧跟的 ExecuteSteamURL 保留前者的来源。
+                    if line[m_url.start():].casefold().startswith("execcommandline:"):
+                        self._last_force_via_shell = line[:m_url.start(1)].rstrip().endswith(" --")
+                    elif forced_id != self._last_forced_id:
+                        self._last_force_via_shell = False
                     self._last_url_cmd = url_cmd
                     self._last_forced_id = forced_id
                     if forced_id == "0":

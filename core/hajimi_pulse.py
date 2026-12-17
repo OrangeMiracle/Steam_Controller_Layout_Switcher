@@ -9,7 +9,7 @@ import sys
 from core.hajimi_devices import SDL_GUIDS
 
 
-PULSE_DLL_SHA256 = "da10482c587a990f113be4e48457077e2636d847c7c944453da3500c3bb362e6"
+PULSE_DLL_SHA256 = "2586748029f52eb103311f79fa1b7563ca670abe804f3a65504a89dd0e219dcc"
 
 
 def verified_pulse_library() -> str:

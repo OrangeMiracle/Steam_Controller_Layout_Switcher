@@ -18,6 +18,7 @@ from core.steam_scanner import (
     _resolve_localized_field,
     detect_vdf_is_siapi,
     parse_text_vdf_dict,
+    require_account_config_root,
     tokenize_text_vdf,
 )
 
@@ -857,7 +858,7 @@ def _backup_existing_vdf(dest_vdf_path: str) -> str:
     shutil.copy2(dest_vdf_path, bak_path)
 
     all_baks = sorted(
-        glob.glob(os.path.join(parent_dir, "controller_neptune.bak_*.vdf")),
+        glob.glob(os.path.join(glob.escape(parent_dir), "controller_neptune.bak_*.vdf")),
         key=lambda p: os.path.getmtime(p),
         reverse=True,
     )
@@ -993,14 +994,7 @@ def deploy_vdf_to_proxy_slot(
     pid = str(proxy_app_id or "").strip()
     assert_target_writable(pid)
 
-    config_root = os.path.join(
-        steam_root,
-        "steamapps",
-        "common",
-        "Steam Controller Configs",
-        account_id,
-        "config",
-    )
+    config_root = require_account_config_root(steam_root, account_id)
     dest_vdf = os.path.join(config_root, pid, "controller_neptune.vdf")
     assert_target_writable(pid, dest_path=dest_vdf, source_path=source_vdf_path)
 
@@ -1035,37 +1029,16 @@ def convert_and_deploy_sc_xinput(
     tid = str(target_app_id or "").strip()
     assert_target_writable(tid)
 
-    config_root = os.path.join(
-        steam_root,
-        "steamapps",
-        "common",
-        "Steam Controller Configs",
-        account_id,
-        "config",
-    )
+    config_root = require_account_config_root(steam_root, account_id)
     source_vdf = os.path.join(config_root, "2622380", "controller_neptune.vdf")
     if not os.path.isfile(source_vdf):
-        scc_parent = os.path.join(
-            steam_root, "steamapps", "common", "Steam Controller Configs"
+        # 只能使用本账号的布局或公用原版模板，不能借用其他账号的文件。
+        template = os.path.join(
+            steam_root, "controller_base", "templates", "controller_neptune_nightreign_orig.vdf"
         )
-        if os.path.isdir(scc_parent):
-            for entry in os.scandir(scc_parent):
-                if entry.is_dir() and entry.name.isdigit():
-                    cand_src = os.path.join(
-                        entry.path, "config", "2622380", "controller_neptune.vdf"
-                    )
-                    if os.path.isfile(cand_src):
-                        source_vdf = cand_src
-                        break
-        if not os.path.isfile(source_vdf):
-            tpl_orig = os.path.join(
-                steam_root,
-                "controller_base",
-                "templates",
-                "controller_neptune_nightreign_orig.vdf",
-            )
-            if os.path.isfile(tpl_orig):
-                source_vdf = tpl_orig
+        if not os.path.isfile(template):
+            raise FileNotFoundError(f"当前 Steam 账号下未找到源配置文件: {source_vdf}")
+        source_vdf = template
 
     target_dir = os.path.join(config_root, tid)
     marker_path = os.path.join(target_dir, PROXY_MARKER_FILENAME)

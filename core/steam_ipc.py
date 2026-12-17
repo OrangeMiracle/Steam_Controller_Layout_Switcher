@@ -104,20 +104,11 @@ def _assign_pid_to_job(h_job: Optional[int], proc_handle_int: int) -> None:
 
 
 def resolve_steam_exe(steam_root: str) -> str:
-    """解析本机 steam.exe 绝对路径。"""
-    cand = os.path.join(steam_root, "steam.exe")
-    if os.path.isfile(cand):
-        return cand
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
-            val, _ = winreg.QueryValueEx(k, "SteamExe")
-            if isinstance(val, str) and val.strip():
-                norm = os.path.normpath(val.strip())
-                if os.path.isfile(norm):
-                    return norm
-    except OSError:
-        pass
-    return cand
+    """沿用启动时确认的安装目录，避免误用工作目录或另一套客户端。"""
+    if not steam_root or not os.path.isabs(steam_root):
+        return ""
+    candidate = os.path.join(steam_root, "steam.exe")
+    return candidate if os.path.isfile(candidate) else ""
 
 
 def dispatch_force_input_appid(
@@ -134,7 +125,7 @@ def dispatch_force_input_appid(
 
     steam_exe = resolve_steam_exe(steam_root)
     if not os.path.isfile(steam_exe):
-        return (False, f"未找到 Steam 主程序: {steam_exe}")
+        return (False, "未找到 Steam 主程序，请启动并登录 Steam 后重启切换器。")
 
     url = f"steam://forceinputappid/{tid}"
     try:
@@ -310,6 +301,7 @@ class SteamInGameManager:
         tid = str(target_app_id or "").strip()
         should_simulate = (
             bool(auto_set_ingame_status)
+            and bool(resolve_steam_exe(steam_root))
             and control_mode == "software"
             and tid.isdigit()
             and int(tid) > 0
@@ -340,34 +332,17 @@ class SteamInGameManager:
                 return ("", "")
 
             if getattr(sys, "frozen", False):
-                cmd = [
-                    sys.executable,
-                    "--ingame-worker",
-                    "--appid",
-                    tid,
-                    "--parent-pid",
-                    str(os.getpid()),
-                    "--steam-root",
-                    steam_root,
-                ]
+                cmd = [sys.executable]
             else:
-                worker_script = os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)), "ingame_worker.py"
-                )
-                if not os.path.isfile(worker_script):
+                # 与打包版共用入口，让子进程从项目目录导入同一套 Steam 库解析逻辑。
+                main_script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py")
+                if not os.path.isfile(main_script):
                     return ("", "")
-
-                py_exe = _resolve_consoleless_python_exe()
-                cmd = [
-                    py_exe,
-                    worker_script,
-                    "--appid",
-                    tid,
-                    "--parent-pid",
-                    str(os.getpid()),
-                    "--steam-root",
-                    steam_root,
-                ]
+                cmd = [_resolve_consoleless_python_exe(), main_script]
+            cmd.extend([
+                "--ingame-worker", "--appid", tid, "--parent-pid", str(os.getpid()),
+                "--steam-root", steam_root,
+            ])
 
             try:
                 proc = subprocess.Popen(

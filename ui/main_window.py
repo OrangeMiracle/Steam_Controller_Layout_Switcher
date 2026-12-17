@@ -1551,16 +1551,21 @@ class MainWindow:
         bot_w.grid(row=2, column=0, sticky="ew")
         bot_w.columnconfigure(0, weight=1)
 
-        steam_root = str(getattr(self._settings, "steam_root", r"F:\Steam"))
-        account_id = str(getattr(self._settings, "account_id", ""))
-        tk.Label(
+        steam_root = str(getattr(self._settings, "steam_root", "") or "").strip()
+        account_id = str(getattr(self._settings, "account_id", "") or "").strip()
+        steam_root = steam_root or "未检测到"
+        account_id = account_id if account_id not in ("", "0") else "未检测到"
+        steam_info = tk.Label(
             bot_w,
             text=f"Steam 目录: {steam_root}   |   账号 ID: {account_id}",
             font=self.theme.mono_small,
             fg=M3Colors.ON_SURFACE_MUTED,
             bg=M3Colors.SURFACE_CONTAINER_LOW,
             anchor="w",
-        ).grid(row=0, column=0, sticky="w")
+            justify="left",
+        )
+        steam_info.grid(row=0, column=0, sticky="ew")
+        steam_info.bind("<Configure>", lambda e, w=steam_info: w.configure(wraplength=max(1, e.width)))
 
         M3Button(
             bot_w,

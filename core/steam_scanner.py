@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import glob
 import os
@@ -133,7 +134,7 @@ def _normalize_win_path(path: str) -> str:
 
 def is_valid_steam_root(path: str, *, require_exe: bool = False) -> bool:
     """校验给定路径是否为有效的 Steam 根目录。"""
-    if not path or not path.strip():
+    if not path or not Path(path.strip().strip('"')).is_absolute():
         return False
     norm = _normalize_win_path(path)
     if os.path.isfile(os.path.join(norm, "steam.exe")):
@@ -145,67 +146,108 @@ def is_valid_steam_root(path: str, *, require_exe: bool = False) -> bool:
     )
 
 
+def _is_account_id(value: str) -> bool:
+    return bool(re.fullmatch(r"[1-9][0-9]{0,9}", value)) and int(value) <= 0xFFFFFFFF
+
+
+def steam_library_folders(steam_root: str) -> list[str]:
+    """读取新旧格式的本机库清单。忽略离线盘、相对路径和重复项。"""
+    if not steam_root or not Path(steam_root).is_absolute() or not os.path.isdir(steam_root):
+        return []
+    libraries = [_normalize_win_path(steam_root)]
+    for subdir in ("steamapps", "config"):
+        path = Path(steam_root) / subdir / "libraryfolders.vdf"
+        try:
+            data = parse_text_vdf_dict(path.read_text(encoding="utf-8-sig"), strict=True)
+        except (OSError, ValueError, RecursionError):
+            continue
+        entries = next((v for k, v in data.items() if k.casefold() == "libraryfolders"), data)
+        if not isinstance(entries, dict):
+            continue
+        for key, entry in entries.items():
+            if not key.isdecimal():
+                continue
+            raw = _casefold_lookup(entry, "path") if isinstance(entry, dict) else entry
+            if not raw or not Path(raw).is_absolute():
+                continue
+            library = _normalize_win_path(raw)
+            if os.path.isdir(library) and library not in libraries:
+                libraries.append(library)
+        break
+    return libraries
+
+
+def _controller_dirs(steam_root: str) -> list[Path]:
+    apps = [Path(lib) / "steamapps" for lib in steam_library_folders(steam_root)]
+    # 移库后旧目录可能还在，优先使用有控制器配置清单的库。
+    apps.sort(key=lambda folder: not (folder / "appmanifest_241100.acf").is_file())
+    return [folder / "common" / "Steam Controller Configs" for folder in apps]
+
+
 def is_valid_account_for_steam_root(steam_root: str, account_id: str) -> bool:
-    """校验给定 Steam3 AccountID 在当前机器的 Steam 目录下是否真实存在配置或用户数据目录。"""
-    acc = (account_id or "").strip()
-    if not acc.isdigit() or int(acc) <= 0 or not steam_root:
+    """仅接受本机确有用户数据或配置的 Steam3 AccountID。"""
+    if not _is_account_id(account_id or "") or not steam_root or not Path(steam_root).is_absolute():
         return False
-    scc_dir = os.path.join(
-        steam_root, "steamapps", "common", "Steam Controller Configs", acc
+    return (Path(steam_root) / "userdata" / account_id).is_dir() or any(
+        (base / account_id).is_dir() for base in _controller_dirs(steam_root)
     )
-    ud_dir = os.path.join(steam_root, "userdata", acc)
-    return os.path.isdir(scc_dir) or os.path.isdir(ud_dir)
 
 
-def detect_steam_root(fallback: str = r"F:\Steam") -> str:
-    """自动探测本机真实 Steam 根目录 (注册表 HKCU/HKLM 含 steam.exe 优先，跨机自适应)。"""
-    candidates: list[str] = []
+def require_account_config_root(steam_root: str, account_id: str) -> str:
+    """扫描器和部署器使用相同的库，未识别账号时禁止拼接相对路径或账号 0。"""
+    if not is_valid_account_for_steam_root(steam_root, account_id):
+        raise PermissionError("未确认当前 Steam 账号，请先登录 Steam 后重启切换器。")
+    bases = _controller_dirs(steam_root)
+    if not bases:
+        raise PermissionError("Steam 安装目录不可用。")
+    base = next((p for p in bases if (p / account_id / "config").is_dir()), None)
+    if base is None:
+        base = next((p for p in bases if (p / account_id).is_dir()), bases[0])
+    return str(base / account_id / "config")
 
-    reg_targets = [
+
+def _fixed_drive_roots() -> list[str]:
+    """仅补查本机固定盘，避免尝试网络映射和可移动介质。"""
+    kernel32 = ctypes.windll.kernel32
+    mask = kernel32.GetLogicalDrives()
+    roots = [f"{chr(65 + i)}:\\" for i in range(26) if mask & (1 << i)]
+    return [root for root in roots if kernel32.GetDriveTypeW(root) == 3]  # DRIVE_FIXED
+
+
+def detect_steam_root(fallback: str = "") -> str:
+    """优先当前用户注册的客户端。只有包含 steam.exe 的绝对路径可作安装目录。"""
+    reg_targets = (
         (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
         (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamExe"),
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
         (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
-    ]
+    )
     for hive, subkey, val_name in reg_targets:
         try:
             with winreg.OpenKey(hive, subkey) as key:
-                val, _ = winreg.QueryValueEx(key, val_name)
-                if isinstance(val, str) and val.strip():
-                    p = _normalize_win_path(val)
-                    if val_name == "SteamExe" or p.casefold().endswith("steam.exe"):
-                        p = os.path.dirname(p)
-                    if p and p not in candidates:
-                        candidates.append(p)
-        except OSError:
+                value, _ = winreg.QueryValueEx(key, val_name)
+            if not isinstance(value, str):
+                continue
+            candidate = os.path.expandvars(value.strip().strip('"'))
+            if os.path.basename(candidate).casefold() == "steam.exe":
+                candidate = os.path.dirname(candidate)
+            if is_valid_steam_root(candidate, require_exe=True):
+                return _normalize_win_path(candidate)
+        except (OSError, ValueError):
             continue
 
-    for extra in (
-        fallback,
-        r"C:\Program Files (x86)\Steam",
-        r"C:\Steam",
-        r"D:\Steam",
-        r"E:\Steam",
-        r"F:\Steam",
-    ):
-        if extra:
-            norm_e = _normalize_win_path(extra)
-            if norm_e not in candidates:
-                candidates.append(norm_e)
-
-    # 第一优先级：真实存在 steam.exe 主程序
-    for cand in candidates:
-        if os.path.isfile(os.path.join(cand, "steam.exe")):
-            return cand
-
-    # 第二优先级：兼容无 steam.exe 的离线测试/Mock 目录
-    for cand in candidates:
-        if os.path.isdir(os.path.join(cand, "steamapps")) or os.path.isdir(
-            os.path.join(cand, "userdata")
-        ):
-            return cand
-
-    return _normalize_win_path(fallback) if fallback else r"C:\Program Files (x86)\Steam"
+    candidates = [fallback]
+    for name in ("ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"):
+        if folder := os.environ.get(name):
+            candidates.append(os.path.join(folder, "Steam"))
+    for candidate in candidates:
+        if is_valid_steam_root(candidate, require_exe=True):
+            return _normalize_win_path(candidate)
+    for drive in _fixed_drive_roots():
+        candidate = os.path.join(drive, "Steam")
+        if is_valid_steam_root(candidate, require_exe=True):
+            return _normalize_win_path(candidate)
+    return ""
 
 
 def tokenize_text_vdf(text: str) -> list[str]:
@@ -322,74 +364,56 @@ def parse_text_vdf_dict(text: str, *, strict: bool = False) -> dict[str, Any]:
 
 
 def detect_active_account_id(steam_root: str, fallback: str = "0") -> str:
-    """自动探测当前机器活跃的 Steam3 AccountID (ActiveProcess 注册表 -> loginusers.vdf -> 本地配置/userdata 目录)。"""
-    reg_active_uid: str = ""
+    """优先 ActiveUser，其次最近登录记录。证据不足时只接受唯一的本地账号。"""
+    unknown = "" if fallback == "" else "0"
+    if not steam_root or not Path(steam_root).is_absolute():
+        return unknown
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess"
         ) as key:
-            au_val, _ = winreg.QueryValueEx(key, "ActiveUser")
-            au_int = int(au_val)
-            if au_int > 0:
-                reg_active_uid = str(au_int)
-                if is_valid_account_for_steam_root(steam_root, reg_active_uid):
-                    return reg_active_uid
-    except (OSError, ValueError, TypeError):
+            active, _ = winreg.QueryValueEx(key, "ActiveUser")
+        account = str(active).strip()
+        if _is_account_id(account):
+            # 首次登录时本地文件可能尚未生成，不能退回另一个旧账号。
+            return account if is_valid_account_for_steam_root(steam_root, account) else unknown
+    except OSError:
         pass
 
-    login_vdf = os.path.join(steam_root, "config", "loginusers.vdf")
-    if os.path.isfile(login_vdf):
+    login_vdf = Path(steam_root) / "config" / "loginusers.vdf"
+    try:
+        data = parse_text_vdf_dict(login_vdf.read_text(encoding="utf-8-sig"), strict=True)
+    except (OSError, ValueError, RecursionError):
+        data = {}
+    users = next((v for k, v in data.items() if k.casefold() == "users"), {})
+    ranked: dict[str, tuple[bool, int, bool]] = {}
+    if isinstance(users, dict):
+        for sid, info in users.items():
+            if not isinstance(info, dict) or not re.fullmatch(r"[0-9]{17}", sid):
+                continue
+            account = str(int(sid) - STEAMID64_BASE)
+            if not _is_account_id(account):
+                continue
+            ts = _casefold_lookup(info, "timestamp") or ""
+            ranked[account] = (
+                _casefold_lookup(info, "MostRecent") == "1",
+                int(ts) if re.fullmatch(r"[0-9]{1,20}", ts) else 0,
+                _casefold_lookup(info, "AutoLogin") == "1",
+            )
+    if ranked:
+        best = max(ranked.values())
+        matches = [account for account, score in ranked.items() if score == best]
+        if len(matches) == 1 and is_valid_account_for_steam_root(steam_root, matches[0]):
+            return matches[0]
+        return unknown
+
+    accounts: set[str] = set()
+    for folder in [Path(steam_root) / "userdata", *_controller_dirs(steam_root)]:
         try:
-            with open(login_vdf, "r", encoding="utf-8", errors="replace") as f:
-                data = parse_text_vdf_dict(f.read())
-            users = data.get("users", {})
-            if isinstance(users, dict) and users:
-                best_acc: Optional[str] = None
-                best_score: tuple[int, int, int] = (-1, -1, -1)
-                for sid_str, info in users.items():
-                    if not sid_str.isdigit() or not isinstance(info, dict):
-                        continue
-                    sid64 = int(sid_str)
-                    if sid64 <= STEAMID64_BASE:
-                        continue
-                    acc_id = str(sid64 - STEAMID64_BASE)
-                    if not is_valid_account_for_steam_root(steam_root, acc_id):
-                        continue
-                    most_recent = 1 if str(info.get("MostRecent", "0")) == "1" else 0
-                    auto_login = 1 if str(info.get("AutoLogin", "0")) == "1" else 0
-                    ts_str = str(info.get("timestamp", info.get("Timestamp", "0")))
-                    ts = int(ts_str) if ts_str.isdigit() else 0
-                    score = (most_recent, ts, auto_login)
-                    if score > best_score:
-                        best_score = score
-                        best_acc = acc_id
-                if best_acc:
-                    return best_acc
+            accounts.update(p.name for p in folder.iterdir() if _is_account_id(p.name) and p.is_dir())
         except OSError:
-            pass
-
-    for sub_rel in (
-        os.path.join("steamapps", "common", "Steam Controller Configs"),
-        "userdata",
-    ):
-        scan_root = os.path.join(steam_root, sub_rel)
-        if os.path.isdir(scan_root):
-            try:
-                numeric_dirs: list[tuple[float, str]] = []
-                for entry in os.scandir(scan_root):
-                    if entry.is_dir() and entry.name.isdigit() and int(entry.name) > 0:
-                        numeric_dirs.append((entry.stat().st_mtime, entry.name))
-                if numeric_dirs:
-                    numeric_dirs.sort(reverse=True)
-                    return numeric_dirs[0][1]
-            except OSError:
-                pass
-
-    if fallback and is_valid_account_for_steam_root(steam_root, fallback):
-        return fallback
-    if reg_active_uid:
-        return reg_active_uid
-    return fallback
+            continue
+    return next(iter(accounts)) if len(accounts) == 1 else unknown
 
 
 def _casefold_lookup(mapping: dict[str, Any], target_key: str) -> Optional[str]:
@@ -777,7 +801,7 @@ def parse_sharded_appinfo_catalog(
     if not os.path.isdir(shard_dir):
         return catalog
 
-    shard_files = sorted(glob.glob(os.path.join(shard_dir, "appinfo_*.vdf")))
+    shard_files = sorted(glob.glob(os.path.join(glob.escape(shard_dir), "appinfo_*.vdf")))
     for fn in shard_files:
         try:
             stat = os.stat(fn)
@@ -917,17 +941,21 @@ class SteamScanner:
 
     def __init__(self, steam_root: Optional[str] = None, account_id: Optional[str] = None) -> None:
         self._lock = threading.RLock()
-        if steam_root and is_valid_steam_root(steam_root):
-            self.steam_root = _normalize_win_path(steam_root)
-        else:
+        if steam_root is None:
             self.steam_root = detect_steam_root()
+        else:
+            self.steam_root = _normalize_win_path(steam_root) if is_valid_steam_root(steam_root) else ""
 
-        req_acc = account_id.strip() if account_id and account_id.strip() else ""
-        if req_acc and is_valid_account_for_steam_root(self.steam_root, req_acc):
+        req_acc = (account_id or "").strip()
+        if is_valid_account_for_steam_root(self.steam_root, req_acc):
             self.account_id = req_acc
         else:
-            detected_acc = detect_active_account_id(self.steam_root, fallback="")
-            self.account_id = detected_acc or req_acc or "0"
+            self.account_id = detect_active_account_id(self.steam_root)
+        try:
+            self._config_root = require_account_config_root(self.steam_root, self.account_id)
+        except PermissionError:
+            self.account_id = "0"
+            self._config_root = ""
 
         self._catalog_cache: dict[str, AppCatalogEntry] = {}
         self._catalog_loaded: bool = False
@@ -946,14 +974,16 @@ class SteamScanner:
 
     @property
     def config_root_dir(self) -> str:
-        return os.path.join(
-            self.steam_root,
-            "steamapps",
-            "common",
-            "Steam Controller Configs",
-            self.account_id,
-            "config",
-        )
+        return self._config_root
+
+    def account_is_current(self) -> bool:
+        """在写入前复核登录账号和配置库，防止程序运行期间换号、移库。"""
+        if not self._config_root or detect_active_account_id(self.steam_root) != self.account_id:
+            return False
+        try:
+            return require_account_config_root(self.steam_root, self.account_id) == self._config_root
+        except PermissionError:
+            return False
 
     def set_proxy_pool_ids(self, proxy_ids: set[str] | list[str]) -> None:
         """登记内部 10 槽位纯 XInput 代理池 AppID 集合，确保不污染用户方案列表与游戏库状态。"""
@@ -965,7 +995,7 @@ class SteamScanner:
 
     def is_proxy_slot_dir(self, app_id: str, dir_path: Optional[str] = None) -> bool:
         aid = str(app_id or "").strip()
-        if not aid:
+        if not aid or not self._config_root:
             return False
         with self._lock:
             if aid in self._proxy_pool_ids:
@@ -980,6 +1010,8 @@ class SteamScanner:
             return list(self._library_folders)
 
     def _refresh_shortcuts(self) -> None:
+        if not self._config_root:
+            return
         sc_path = os.path.join(
             self.steam_root, "userdata", self.account_id, "config", "shortcuts.vdf"
         )
@@ -993,35 +1025,14 @@ class SteamScanner:
         self._shortcuts_by_u32 = by_u32
 
     def _scan_installed_manifests(self) -> None:
-        libs: list[str] = []
-        lf_vdf = os.path.join(self.steam_root, "steamapps", "libraryfolders.vdf")
-        if os.path.isfile(lf_vdf):
-            try:
-                with open(lf_vdf, "r", encoding="utf-8", errors="replace") as f:
-                    data = parse_text_vdf_dict(f.read())
-                root = data.get("libraryfolders", data)
-                if isinstance(root, dict):
-                    for val in root.values():
-                        if isinstance(val, dict) and "path" in val:
-                            p = _normalize_win_path(str(val["path"]))
-                            if os.path.isdir(p) and p not in libs:
-                                libs.append(p)
-                        elif isinstance(val, str) and os.path.isdir(val):
-                            p = _normalize_win_path(val)
-                            if p not in libs:
-                                libs.append(p)
-            except OSError:
-                pass
-
-        if self.steam_root not in libs and os.path.isdir(self.steam_root):
-            libs.insert(0, self.steam_root)
+        libs = steam_library_folders(self.steam_root)
 
         installed: dict[str, str] = {}
         for lib in libs:
             steamapps_dir = os.path.join(lib, "steamapps")
             if not os.path.isdir(steamapps_dir):
                 continue
-            for acf_path in glob.glob(os.path.join(steamapps_dir, "appmanifest_*.acf")):
+            for acf_path in glob.glob(os.path.join(glob.escape(steamapps_dir), "appmanifest_*.acf")):
                 try:
                     with open(acf_path, "r", encoding="utf-8", errors="replace") as f:
                         acf_data = parse_text_vdf_dict(f.read())
@@ -1094,10 +1105,12 @@ class SteamScanner:
 
         严格排除：
         - 任何已存在真实用户 config/<appid> 目录（无 .sc_proxy_marker）的 AppID
-        - configset_FXA996040283A.vdf 等任何非 neptune configset 中已有云端/工坊覆盖绑定的 AppID
+        - configset_FX*.vdf 等任何非 neptune configset 中已有云端/工坊覆盖绑定的 AppID
         - 受保护 AppID (2622380, 413080) 与系统虚拟/运行时 AppID
         优先挑选未安装的自有正版游戏，保证零冲突与跨会话稳定性。
         """
+        if not self._config_root:
+            return []
         with self._lock:
             self._scan_installed_manifests()
             self._ensure_catalog_loaded()
@@ -1117,7 +1130,7 @@ class SteamScanner:
 
             configset_occupied: set[str] = set()
             if os.path.isdir(cfg_root):
-                for cf in glob.glob(os.path.join(cfg_root, "configset_*.vdf")):
+                for cf in glob.glob(os.path.join(glob.escape(cfg_root), "configset_*.vdf")):
                     bname = os.path.basename(cf).casefold()
                     if bname == "configset_controller_neptune.vdf":
                         continue
@@ -1149,7 +1162,7 @@ class SteamScanner:
                     aid.isdigit()
                     and int(aid) >= 10
                     and aid not in forbidden
-                    and (not owned_ids or aid in owned_ids)
+                    and aid in owned_ids
                 )
 
             selected: list[str] = []
@@ -1271,7 +1284,7 @@ class SteamScanner:
             return None
         return folder / (name if name.casefold().endswith(".vdf") else name + ".vdf")
 
-    def _index_selections(self, workshop_root: Path) -> dict[str, set[str]]:
+    def _index_selections(self, workshop_roots: list[Path]) -> dict[str, set[str]]:
         """设备索引优先，随后才是 Neptune、Triton。其他设备只提供工坊绑定证据。"""
         cfg = Path(self.config_root_dir)
         bound: dict[str, set[str]] = {}
@@ -1290,7 +1303,7 @@ class SteamScanner:
                 if aid in self._active_paths or not (slot.startswith("fx") or slot in slots):
                     continue
                 if pub.isdecimal() and pub != "0":
-                    files_in_item = self._workshop_files(workshop_root / pub)
+                    files_in_item = self._workshop_files(workshop_roots, pub)
                     if len(files_in_item) == 1:
                         self._active_paths[aid] = files_in_item[0]
                 elif entry.get("template"):
@@ -1302,11 +1315,16 @@ class SteamScanner:
         return bound
 
     @staticmethod
-    def _workshop_files(folder: Path) -> list[Path]:
-        try:
-            return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.casefold() in {".vdf", ".bin"})
-        except OSError:
-            return []
+    def _workshop_files(roots: list[Path], pub: str) -> list[Path]:
+        for root in roots:
+            try:
+                files = sorted(p for p in (root / pub).iterdir()
+                               if p.is_file() and p.suffix.casefold() in {".vdf", ".bin"})
+                if files:
+                    return files
+            except OSError:
+                continue
+        return []
 
     def _active_path(self, aid: str) -> Path | None:
         folder = Path(self.config_root_dir) / aid
@@ -1336,9 +1354,12 @@ class SteamScanner:
 
         index: dict[str, list[GameSavedScheme]] = {}
         steam = Path(self.steam_root)
-        workshop = steam / "steamapps" / "workshop"
-        content = workshop / "content" / "241100"
-        bound = self._index_selections(content)
+        # 工坊和手柄配置不一定在同一个库，移库残留时优先读取当前配置所在的库。
+        workshops = [Path(lib) / "steamapps" / "workshop" for lib in steam_library_folders(self.steam_root)]
+        config_apps = Path(self.config_root_dir).parents[3]
+        workshops.sort(key=lambda folder: folder.parent != config_apps)
+        contents = [folder / "content" / "241100" for folder in workshops]
+        bound = self._index_selections(contents)
         account = steam / "userdata" / self.account_id
         subscriptions = account / "ugc" / "241100_subscriptions.vdf"
         subscribed = {
@@ -1347,19 +1368,25 @@ class SteamScanner:
             if isinstance(info, dict) and info.get("disabled_locally", "0") == "0"
             and str(info.get("publishedfileid", "")).isdecimal()
         }
-        details = self._read_index(workshop / "appworkshop_241100.acf", "AppWorkshop")
-        if not subscriptions.is_file():
-            items = details.get("WorkshopItemDetails", {})
-            if isinstance(items, dict):
+        installed: set[str] = set()
+        has_install_index = False
+        has_subscriptions = subscriptions.is_file()
+        for workshop in workshops:
+            details = self._read_index(workshop / "appworkshop_241100.acf", "AppWorkshop")
+            items = details.get("WorkshopItemDetails")
+            if not has_subscriptions and isinstance(items, dict):
                 subscribed.update(pub for pub, info in items.items()
                                   if isinstance(info, dict) and info.get("subscribedby") == self.account_id)
-        installed = details.get("WorkshopItemsInstalled")
-        if isinstance(installed, dict):
+            local = details.get("WorkshopItemsInstalled")
+            if isinstance(local, dict):
+                installed.update(local)
+                has_install_index = True
+        if has_install_index:
             subscribed.intersection_update(installed)
 
         # 只打开已登记的条目，不遍历全局模板或依据动作名推测游戏归属。
         registered = sorted(pub for pub in subscribed.union(bound) if pub.isdecimal())
-        sources = [(f"workshop:{pub}", bound.get(pub), self._workshop_files(content / pub))
+        sources = [(f"workshop:{pub}", bound.get(pub), self._workshop_files(contents, pub))
                    for pub in registered]
         remote = account / "241100" / "remote"
         sources.extend((f"cloud:{path.name}", None, [path])
@@ -1406,6 +1433,8 @@ class SteamScanner:
         force_refresh: bool = False,
     ) -> list[GameSavedScheme]:
         """只列出 Steam 当前布局与当前账号登记的该游戏工坊或云端布局。"""
+        if not self._config_root:
+            return []
         aid = str(app_id or "").strip()
         if not aid or aid in {"0", ".", ".."} or any(c in aid for c in "/\\:\x00"):
             return []
@@ -1477,6 +1506,8 @@ class SteamScanner:
             return "Steam 自动跟随"
         if key in SYSTEM_SPECIAL_NAMES:
             return SYSTEM_SPECIAL_NAMES[key]
+        if not self._config_root:
+            return f"AppID {key}" if key.isdigit() else key
 
         with self._lock:
             if not self._shortcuts_by_dir:
@@ -1554,6 +1585,8 @@ class SteamScanner:
         selected_schemes: Optional[dict[str, str]] = None,
     ) -> list[ControllerProfile]:
         """扫描 Steam Controller Configs/<account_id>/config/* 下的全部已有用户手柄方案（自动过滤内部代理槽位）。"""
+        if not self._config_root:
+            return []
         with self._lock:
             if self._profiles_cache is None or force_refresh:
                 self._refresh_shortcuts()
@@ -1655,6 +1688,8 @@ class SteamScanner:
 
     def get_library_games(self, force_refresh: bool = False) -> list[SteamGameItem]:
         """离线聚合游戏库并关联 Steam 当前布局，自动忽略内部代理目录。"""
+        if not self._config_root:
+            return []
         with self._lock:
             if self._library_cache is not None and not force_refresh:
                 return list(self._library_cache)

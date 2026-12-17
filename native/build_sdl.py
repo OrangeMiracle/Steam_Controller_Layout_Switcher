@@ -1,6 +1,7 @@
 """Rebuild the x64 SwitcherSDL3 library from a pinned upstream source archive."""
 
 from hashlib import file_digest
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ def digest(path: Path) -> str:
 
 
 def build() -> None:
-    cmake = shutil.which("cmake") or r"C:\Program Files\CMake\bin\cmake.exe"
+    cmake = shutil.which("cmake") or Path(os.environ["ProgramFiles"]) / "CMake/bin/cmake.exe"
     source = WORK / f"SDL3-{VERSION}"
     build_dir = WORK / "cmake"
     archive = WORK / ARCHIVE
@@ -47,6 +48,10 @@ def build() -> None:
         "-DSDL_EXAMPLES=OFF", "-DSDL_INSTALL=OFF", "-DSDL_LIBC=OFF",
         "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /OPT:REF /OPT:ICF /Brepro",
         "-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /MP8 /Brepro",
+        # VS uses the C++ flags for this mixed-language target, including its C files.
+        # Map __FILE__ in SDL assertion messages to a stable relative path.
+        "-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /MP8 /Brepro "
+        f'/experimental:deterministic "/pathmap:{source}=SDL3"',
     ]
     # SDL enables C++ partway through configuration on Windows. Regenerate with
     # both language caches populated so a fresh VS build gets the Release flags.

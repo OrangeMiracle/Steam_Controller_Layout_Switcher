@@ -22,6 +22,8 @@ import time
 import winreg
 from typing import Callable, Optional
 
+from core.steam_scanner import is_valid_steam_root, steam_library_folders
+
 SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
@@ -68,25 +70,11 @@ def _discover_official_steam_api64_dlls(
     if dll_hint and os.path.isfile(dll_hint):
         candidates.append(dll_hint)
 
-    lib_roots = [steam_root]
-    lf_vdf = os.path.join(steam_root, "steamapps", "libraryfolders.vdf")
-    if os.path.isfile(lf_vdf):
-        try:
-            with open(lf_vdf, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if '"path"' in line.lower():
-                        parts = line.split('"')
-                        if len(parts) >= 4:
-                            p = os.path.normpath(parts[3].replace("\\\\", "\\"))
-                            if os.path.isdir(p) and p not in lib_roots:
-                                lib_roots.append(p)
-        except OSError:
-            pass
-
-    for lib in lib_roots:
+    for lib in steam_library_folders(steam_root):
         common_dir = os.path.join(lib, "steamapps", "common")
         if not os.path.isdir(common_dir):
             continue
+        common_dir = glob.escape(common_dir)
         # 先扫浅层再扫深层，收集最多 6 个干净候选即可，保证毫秒级启动
         for pattern in (
             os.path.join(common_dir, "*", "steam_api64.dll"),
@@ -287,9 +275,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Steam In-Game Status Worker")
     parser.add_argument("--appid", required=True, type=int, help="Target Steam AppID")
     parser.add_argument("--parent-pid", required=True, type=int, help="Parent PID")
-    parser.add_argument("--steam-root", default=r"F:\Steam", help="Steam root directory")
+    parser.add_argument("--steam-root", required=True, help="Steam root directory")
     parser.add_argument("--dll-hint", default="", help="Optional steam_api64.dll path")
     args = parser.parse_args()
+
+    if not is_valid_steam_root(args.steam_root, require_exe=True):
+        sys.stdout.write("ERR invalid_steam_root\n")
+        sys.stdout.flush()
+        return 1
 
     if args.appid <= 0:
         sys.stdout.write("ERR invalid_appid\n")

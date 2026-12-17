@@ -398,6 +398,7 @@ class ControllerTelemetrySnapshot:
     battery_voltage_mv: Optional[int] = None
     battery_is_charging: bool = False
     battery_is_cached: bool = False
+    triton_ble_connected: bool = False  # 只统计经 PnP 确认在线的二代蓝牙端点。
 
 
 @dataclass(frozen=True, slots=True)
@@ -1331,6 +1332,9 @@ class ControllerTelemetryMonitor:
                     fast_snap = ControllerTelemetrySnapshot(
                         controller_conn_state=detected_kind,
                         controller_is_connected=True,
+                        triton_ble_connected=detected_kind == "bluetooth" and any(
+                            ep.pid == PID_TRITON_BLE for ep in vendor_eps
+                        ),
                         controller_status_text=CONN_STATUS_TEXT_MAP.get(
                             detected_kind, "已连接"
                         ),
@@ -1453,6 +1457,9 @@ class ControllerTelemetryMonitor:
         online_snap = ControllerTelemetrySnapshot(
             controller_conn_state=active_kind,
             controller_is_connected=(active_kind in CONNECTED_STATES),
+            triton_ble_connected=active_kind == "bluetooth" and any(
+                ep.pid == PID_TRITON_BLE for ep in direct_eps
+            ),
             controller_status_text=CONN_STATUS_TEXT_MAP.get(active_kind, "已连接"),
             battery_percent=final_pct,
             battery_voltage_mv=final_mv,

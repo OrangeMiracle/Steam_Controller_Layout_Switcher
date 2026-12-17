@@ -53,8 +53,6 @@ from core.steam_scanner import (
     detect_active_account_id,
     detect_steam_root,
     inspect_controller_vdf,
-    is_valid_account_for_steam_root,
-    is_valid_steam_root,
 )
 from core.vdf_converter import (
     assert_target_writable,
@@ -65,6 +63,8 @@ from core.vdf_converter import (
 )
 
 PROXY_POOL_SIZE = 10
+_ACCOUNT_NOTICE = "未确认当前 Steam 账号或账号已切换，请登录 Steam 后重启切换器。"
+_BLE_LAN_NOTICE = "蓝牙局域网使用 SDL 映射，切换器不强制锁定 Steam 布局。"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,9 +118,10 @@ class BackendService:
             self._settings.steam_root != self._scanner.steam_root
             or self._settings.account_id != self._scanner.account_id
         ):
-            if self._settings.account_id != self._scanner.account_id:
-                self._settings.proxy_pool_app_ids = []
-                self._settings.selected_schemes = {}
+            self._settings.control_mode = "steam"
+            self._settings.selected_app_id = ""
+            self._settings.proxy_pool_app_ids = []
+            self._settings.selected_schemes = {}
             self._settings.steam_root = self._scanner.steam_root
             self._settings.account_id = self._scanner.account_id
             self._settings_dirty = True
@@ -225,12 +226,15 @@ class BackendService:
             self._compat_guard.on_force_url_observed(forced_id)
 
     def _use_native_input(
-        self, app_id: str, notice: str, *, temporary: bool = False
+        self, app_id: str, notice: str, *, temporary: bool = False, preserve_launcher: bool = False
     ) -> tuple[bool, str]:
         """仅释放本会话仍持有的锁，不干预 Steam 或其他启动器接管的状态。"""
         self._compat_guard.cancel_pending()
-        last = self._log_watcher.get_snapshot().last_forced_id
-        owns_lock = self._dispatched_lock_in_session and last == self._active_dispatch_id
+        snap = self._log_watcher.get_snapshot()
+        owns_lock = (
+            self._dispatched_lock_in_session and snap.last_forced_id == self._active_dispatch_id
+            and not (preserve_launcher and snap.last_force_via_shell)
+        )
         if owns_lock:
             ok, detail = dispatch_force_input_appid(self._settings.steam_root, "0")
             if not ok:
@@ -254,11 +258,66 @@ class BackendService:
         self._notify_subscribers()
         return False, notice
 
+    def _triton_ble_online(self) -> bool:
+        tel = self._telemetry_monitor.get_snapshot()
+        return (
+            tel.controller_is_connected is True and tel.controller_conn_state == "bluetooth"
+            and tel.triton_ble_connected is True
+        )
+
+    def _bluetooth_lan_active(self, app_id: str) -> bool:
+        return (
+            app_id == "2622380" and self._settings.launcher_compat_mode
+            and self._triton_ble_online() and self._hajimi_launcher.active_sdl_lan()
+        )
+
+    def _yield_bluetooth_lan(self) -> tuple[bool, str]:
+        """只撤回切换器自己的黑夜君临锁；保留启动器的指令与本局 SDL 映射。"""
+        if self._resume_intent:
+            self._cancel_resume(_BLE_LAN_NOTICE)
+        if self._active_dispatch_id and self._settings.selected_app_id == "2622380":
+            if self._release_failed:
+                return False, self._input_route_notice
+            _, detail = self._use_native_input("2622380", _BLE_LAN_NOTICE, preserve_launcher=True)
+            if self._release_failed:
+                with self._lock:
+                    self._input_route_notice = f"蓝牙局域网交还失败，请手动交还 Steam。{detail}"
+                self._notify_subscribers()
+                return False, self._input_route_notice
+        elif not self._active_dispatch_id and self._input_route_notice != _BLE_LAN_NOTICE:
+            with self._lock:
+                self._input_route_notice = _BLE_LAN_NOTICE
+            self._notify_subscribers()
+        return False, _BLE_LAN_NOTICE
+
     def refresh_input_routing(self) -> bool:
         """只复核当前锁和因设备偏好暂停的本会话锁。返回旧锁能否继续补发。"""
         with self._control_lock:
             if self._is_shutdown:
                 return False
+            if (self._active_dispatch_id or self._resume_intent) and not self._scanner.account_is_current():
+                # 已经换号时不向新账号发送旧锁或交还命令。
+                self._compat_guard.cancel_pending()
+                self._ingame_mgr.stop(wait=False)
+                with self._lock:
+                    self._resume_intent = None
+                    self._settings.control_mode = "steam"
+                    self._settings.selected_app_id = ""
+                    self._active_dispatch_id = self._active_proxy_id = ""
+                    self._using_xinput_proxy = self._dispatched_lock_in_session = False
+                    self._input_route_notice = _ACCOUNT_NOTICE
+                    self._save_settings_locked()
+                self._notify_subscribers()
+                return False
+            self._hajimi_launcher.expire_sdl_session()
+            if self._active_dispatch_id or self._resume_intent:
+                if self._bluetooth_lan_active(self._settings.selected_app_id):
+                    self._yield_bluetooth_lan()
+                    return False
+            elif self._input_route_notice == _BLE_LAN_NOTICE and not self._bluetooth_lan_active("2622380"):
+                with self._lock:
+                    self._input_route_notice = ""
+                self._notify_subscribers()
             if self._resume_intent:
                 app_id, scheme_id = self._resume_intent
                 if self._log_watcher.get_snapshot().last_forced_id not in ("", "0"):
@@ -333,54 +392,36 @@ class BackendService:
         self._notify_subscribers()
 
     def _load_settings_from_disk(self) -> AppSettings:
-        default_root = detect_steam_root(fallback=r"F:\Steam")
-        default_acc = detect_active_account_id(default_root, fallback="0")
-        defaults = AppSettings(steam_root=default_root, account_id=default_acc)
+        raw = {}
+        try:
+            with open(self._settings_path, "r", encoding="utf-8-sig") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                raw = loaded
+        except (OSError, ValueError, RecursionError):
+            pass
 
-        if not os.path.isfile(self._settings_path):
+        # 保存的目录仅在注册表失效时作备选。旧账号即使还在 userdata 里也不能覆盖当前登录账号。
+        saved_root = str(raw.get("steam_root", "")).strip().strip('"')
+        saved_acc = str(raw.get("account_id", "")).strip()
+        steam_root = detect_steam_root(fallback=saved_root)
+        account_id = detect_active_account_id(steam_root)
+        defaults = AppSettings(steam_root=steam_root, account_id=account_id)
+        if not raw:
             return defaults
 
         try:
-            with open(self._settings_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            if not isinstance(raw, dict):
-                return defaults
-
             mode = str(raw.get("control_mode", defaults.control_mode)).strip().lower()
             if mode not in ("steam", "software"):
                 mode = "steam"
 
-            healed = False
-            saved_root = str(raw.get("steam_root", "")).strip()
-            default_has_exe = os.path.isfile(os.path.join(default_root, "steam.exe"))
-            if saved_root and os.path.isfile(os.path.join(saved_root, "steam.exe")):
-                steam_root = saved_root
-            elif (
-                saved_root
-                and is_valid_steam_root(saved_root)
-                and (
-                    not default_has_exe
-                    or os.path.normcase(os.path.abspath(saved_root))
-                    != os.path.normcase(r"F:\Steam")
-                )
-            ):
-                # 兼容单元测试显式传入的离线 Mock Steam 目录
-                steam_root = saved_root
-            else:
-                steam_root = default_root
-                if saved_root and saved_root != default_root:
-                    healed = True
-
-            saved_acc = str(raw.get("account_id", "")).strip()
-            if saved_acc and is_valid_account_for_steam_root(steam_root, saved_acc):
-                account_id = saved_acc
-                account_changed = False
-            else:
-                probed_acc = detect_active_account_id(steam_root, fallback="")
-                account_id = probed_acc or default_acc
-                account_changed = bool(saved_acc and account_id != saved_acc)
-                if saved_acc != account_id:
-                    healed = True
+            account_changed = (
+                not steam_root
+                or account_id == "0"
+                or saved_acc != account_id
+                or not os.path.isabs(saved_root)
+                or os.path.normcase(os.path.realpath(saved_root)) != os.path.normcase(steam_root)
+            )
 
             selected_app_id = str(raw.get("selected_app_id", "")).strip()
             selected_schemes: dict[str, str] = {}
@@ -412,7 +453,7 @@ class BackendService:
                             seen_p.add(ps)
                             proxy_pool_app_ids.append(ps)
 
-            if healed:
+            if account_changed:
                 self._settings_dirty = True
 
             # 暂时不可用的磁盘也保留原路径，文件存在性在用户操作时检查。
@@ -500,6 +541,8 @@ class BackendService:
 
     def _ensure_proxy_pool_initialized(self, force_replenish: bool = False) -> list[str]:
         """初始化并预注册 10 个干净自有数字 AppID 构成的环形纯 XInput 代理池。"""
+        if not self._scanner.account_is_current():
+            return []
         with self._lock:
             if self._proxy_pool_initialized and not force_replenish:
                 return list(self._settings.proxy_pool_app_ids)
@@ -931,7 +974,8 @@ class BackendService:
 
         # 3. 按需交还 Steam 自动跟随控制权
         if should_release:
-            dispatch_force_input_appid(steam_root, "0", wait_completion=True)
+            if self._scanner.account_is_current():
+                dispatch_force_input_appid(steam_root, "0", wait_completion=True)
             with self._lock:
                 self._settings.control_mode = "steam"
                 self._using_xinput_proxy = False
@@ -1005,6 +1049,10 @@ class BackendService:
         sid = str(scheme_id or "").strip()
         if not aid or aid == "0":
             return self.hand_back_to_steam()
+        if not self._scanner.account_is_current():
+            return False, _ACCOUNT_NOTICE
+        if self._bluetooth_lan_active(aid):
+            return self._yield_bluetooth_lan()
 
         schemes = self.get_game_schemes(aid)
         if sid:
@@ -1152,6 +1200,8 @@ class BackendService:
 
         try:
             assert_target_writable(tid)
+            if not self._scanner.account_is_current():
+                return False, _ACCOUNT_NOTICE
             with self._lock:
                 steam_root = self._settings.steam_root
                 account_id = self._settings.account_id
@@ -1213,6 +1263,8 @@ class BackendService:
     def _hajimi_blocker(self) -> str:
         if self._is_shutdown:
             return "切换器正在退出，无法启动基米包。"
+        if not self._scanner.account_is_current():
+            return _ACCOUNT_NOTICE
         if not self._settings.launcher_compat_mode:
             return "请先开启「基米包手柄方案兼容」。"
         if self._settings.control_mode == "software" and (
@@ -1252,6 +1304,11 @@ class BackendService:
                 commit_guard=commit_guard,
                 standard_notice=(route.notice or "沿用 Steam 的手柄设置。") if third_party else "",
             )
+            if result[0] and preview and not third_party and self._triton_ble_online():
+                return True, (
+                    f"{result[1]}\n蓝牙手柄进入局域网后，检测到 SDL 映射时将停止强制锁定。"
+                    "若按键无响应，请手动交还 Steam。"
+                )
             if result[0] and not preview:
                 self._notify_subscribers()
             return result

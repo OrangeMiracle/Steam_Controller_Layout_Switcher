@@ -11,7 +11,7 @@ from typing import Optional
 
 @dataclass(slots=True)
 class GameSavedScheme:
-    scheme_id: str               # 唯一稳定标识，如 "local:2622380:controller_neptune.vdf"、"workshop:3579338544"
+    scheme_id: str               # 唯一稳定标识，如 "local:2622380:controller_neptune.vdf"、"workshop:<发布文件ID>"
     app_id: str                  # 归属逻辑游戏 AppID
     title: str                   # 方案显示标题
     description: str             # 方案简述
@@ -100,7 +100,7 @@ class AppSettings:
     auto_set_ingame_status: bool = False     # 自动把当前选中的游戏设置 Steam 状态为「游戏中」
     release_on_exit: bool = True             # 退出时自动交还给 Steam 控制 (forceinputappid/0)
     minimize_to_tray_on_close: bool = True   # 关闭面板时最小化到系统托盘
-    steam_root: str = r"F:\Steam"
+    steam_root: str = ""                    # 启动时检测，空值表示本机未定位到 Steam
     account_id: str = "0"
     selected_schemes: dict[str, str] = field(default_factory=dict)  # v1.2: {app_id: scheme_id}
     proxy_pool_app_ids: list[str] = field(default_factory=list)     # v1.2: 预注册的 10 个空闲自有代理槽位 AppID

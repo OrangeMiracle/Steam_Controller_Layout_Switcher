@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import re
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from ctypes import wintypes
 from pathlib import Path
@@ -48,7 +51,7 @@ class _ProcessEntry(ctypes.Structure):
     ]
 
 
-def _running_target(launcher_name: str) -> str:
+def _running_target(launcher_name: str, *, pid: int | None = None) -> str:
     """只检查进程名，不打开或干预任何游戏进程。"""
     targets = _TARGETS | {launcher_name.casefold()}
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -67,7 +70,7 @@ def _running_target(launcher_name: str) -> str:
     try:
         step = kernel.Process32FirstW
         while step(handle, ctypes.byref(entry)):
-            if entry.szExeFile.casefold() in targets:
+            if (pid is None or entry.th32ProcessID == pid) and entry.szExeFile.casefold() in targets:
                 return entry.szExeFile
             step = kernel.Process32NextW
         error = ctypes.get_last_error()
@@ -128,7 +131,52 @@ class HajimiLauncher:
 
     def __init__(self) -> None:
         self._launcher: subprocess.Popen | None = None
+        self._sdl_exe: Path | None = None
+        self._launch_ns = 0
+        self._runs_mtime = -1
+        self._last_run: Path | None = None
         self.status = ""
+
+    def expire_sdl_session(self) -> None:
+        """启动器可能将控制交给子进程。进程全部退出后，不沿用本次启动记录。"""
+        if self._sdl_exe and self._launcher and self._launcher.poll() is not None:
+            if not _running_target(self._sdl_exe.name):
+                self._sdl_exe = None
+
+    def active_sdl_lan(self) -> bool:
+        """仅接受本次带映射启动后创建、仍在运行且已初始化 SDL 的 LAN 游戏。"""
+        if not self._sdl_exe:
+            return False
+        runs = self._sdl_exe.parent / "Launcher" / "App" / "Data" / "Runs"
+        try:
+            # 目录增删时才重新选最新一局。日志可能稍晚才出现或写完。
+            mtime = runs.stat().st_mtime_ns
+            if self._runs_mtime != mtime:
+                self._last_run = max(
+                    (d for d in runs.iterdir() if len(d.name) == 32 and d.is_dir()),
+                    key=lambda d: os.path.getctime(d), default=None,
+                )
+                self._runs_mtime = mtime
+            run = self._last_run
+            if run is None:
+                return False
+            with (run / "lan-native.json").open("rb") as stream:
+                record = json.loads(stream.read(4096))
+            if not isinstance(record, dict) or record.get("runId") != run.name:
+                return False
+            pid = record.get("pid")
+            if type(pid) is not int or pid <= 0:
+                return False
+            # lan-native 的 creation 是以 1601 年为起点的 Windows FILETIME。
+            created_ns = (int(record["creation"]) - 116444736000000000) * 100
+            if not self._launch_ns <= created_ns <= time.time_ns():
+                return False
+            with (run / "lan-steam.log").open("rb") as stream:
+                if not re.search(rb"LANSTEAM\|PAD_SDL init=1(?:\s|$)", stream.read(4096)):
+                    return False
+            return _running_target(self._sdl_exe.name, pid=pid).casefold() == "nightreign.exe"
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            return False
 
     def _spawn(self, exe_path: str, env: dict[str, str]) -> None:
         # 避免外部启动器继承 PyInstaller 设置的 DLL 搜索路径。
@@ -184,10 +232,14 @@ class HajimiLauncher:
                 if preview:
                     return True, f"启动器：{exe_path}\n{layout.summary(start_press=start_press)}"
             with commit_guard():
+                started_ns = time.time_ns()
                 try:
                     self._spawn(exe_path, env)
                 except FileNotFoundError:
                     return False, f"找不到基米包启动器，请点击「选择路径」重新选择。\n{exe_path}"
+                self._sdl_exe = None if standard_notice else Path(exe_path)
+                self._launch_ns = started_ns
+                self._runs_mtime = -1
                 self.status = message
             return True, message
         except Exception as exc:
