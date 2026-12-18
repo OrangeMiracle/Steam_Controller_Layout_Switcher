@@ -1,0 +1,150 @@
+/* Dark Material surfaces. Keep system fonts and scaling on both desktops. */
+@define-color canvas #0e1515;
+@define-color low #151e1e;
+@define-color card #1b2626;
+@define-color high #253131;
+@define-color ink #e3eeeb;
+@define-color soft #b0c4c0;
+@define-color mint #89efd3;
+@define-color on_mint #00382d;
+@define-color stroke #465855;
+@define-color sun #ffca98;
+@define-color danger #ffb4ab;
+
+window.background {
+    background-color: @canvas;
+    color: @ink;
+}
+headerbar {
+    min-height: 46px;
+    padding: 0 10px;
+    box-shadow: none;
+    background: @canvas;
+    color: @ink;
+    border: none;
+}
+.body { padding: 4px 18px 10px; }
+.strong { font-weight: 700; }
+.headline { font-size: 1.32em; font-weight: 750; }
+.caption, .subtle, .warning, .error, .success {
+    font-size: 0.93em;
+    color: @soft;
+}
+.subtle { color: #c2ddd8; }
+.eyebrow { color: @mint; font-size: 0.9em; font-weight: 650; }
+.warning { color: @sun; }
+.success { color: @mint; }
+.error { color: @danger; }
+
+.hero {
+    background: linear-gradient(105deg, #16483f, #203837 70%, #243435);
+    padding: 15px 18px;
+    border-radius: 28px 28px 10px 10px;
+    color: #e7fff6;
+}
+.controller {
+    background: @mint;
+    color: @on_mint;
+    min-height: 52px;
+    min-width: 52px;
+    border-radius: 18px 26px 18px 26px;
+}
+.browser { background-color: @low; padding: 14px; border-radius: 12px 24px 24px 24px; }
+.detail { background-color: @card; padding: 20px; border-radius: 24px 12px 24px 24px; }
+.layout-card { background-color: @high; padding: 14px 16px; border-radius: 18px; }
+.launcher { background-color: @low; padding: 12px 16px; border-radius: 20px; }
+.launcher:disabled { background-color: #161c1c; }
+.launcher:disabled label, .launcher:disabled image { color: #8b9694; }
+.dialog-body { padding: 16px 22px 20px; }
+.dialog-text { background-color: @card; padding: 18px; border-radius: 18px; }
+
+/* Explicit, non-animated hover, active and keyboard states. */
+button.action, .segments button {
+    min-height: 38px;
+    padding: 0 16px;
+    color: @ink;
+    font-weight: 650;
+    text-shadow: none;
+    box-shadow: none;
+    border: none;
+    background: none;
+    border-radius: 100px;
+    transition: none;
+}
+button.action.primary { background: @mint; color: @on_mint; min-height: 46px; font-size: 1.08em; }
+button.action.primary:hover { background: #a6f9df; }
+button.action.primary:active { background: #6ed7bb; }
+button.action.tonal { background: #344948; color: #dbf3ee; }
+button.action.tonal:hover { background: #435e5b; }
+button.action.tonal:active { background: #526d6a; }
+button.action.quiet { color: #b3e4d8; padding: 0 10px; min-height: 34px; }
+button.action.quiet:hover { background: @high; }
+button.action.quiet:active { background: #344948; }
+button.action.release {
+    min-height: 46px;
+    padding: 0 22px;
+    background: #ffdfbf;
+    color: #442500;
+    font-size: 1.05em;
+    font-weight: 750;
+}
+button.action.release.held { background: @sun; }
+button.action.release:hover { background: #ffebd7; }
+button.action.release:active { background: #f5b679; }
+button.action:disabled {
+    color: #859390;
+    background: #2a3636;
+    opacity: 1;
+}
+button.action.quiet:disabled { background: transparent; }
+button.action:focus-visible, checkbutton:focus-visible {
+    outline: 2px solid @mint;
+    outline-offset: 2px;
+}
+
+.segments { background: #222f2e; padding: 3px; border-radius: 22px; }
+.segments button { color: @soft; padding: 0 13px; min-height: 33px; }
+.segments button:hover { background: #354744; color: @ink; }
+.segments button:checked { background: #345d53; color: #cdfbec; }
+.segments button:focus-visible, listview.games row:focus-visible {
+    outline: 2px solid @mint;
+    outline-offset: -2px;
+}
+.game-search {
+    min-height: 38px;
+    padding: 0 12px;
+    background: @high;
+    color: @ink;
+    border-radius: 18px;
+    border: 1px solid transparent;
+    box-shadow: none;
+}
+.game-search:focus-within { border-color: @mint; outline: none; }
+.game-search text { color: @ink; }
+.game-search image, .game-search placeholder { color: @soft; }
+checkbutton check:checked { color: @on_mint; background: @mint; border-color: @mint; }
+
+/* Keep row height independent of translated titles and layout file paths. */
+listview.games { background: transparent; color: @ink; }
+listview.games row {
+    background: transparent;
+    border-radius: 17px;
+    margin: 2px 0;
+    padding: 8px 10px;
+    transition: none;
+}
+listview.games row:hover { background-color: @high; }
+listview.games row:selected { background-color: #284840; color: #f1fff9; }
+listview.games row:selected .caption { color: #c0dad4; }
+.avatar { min-width: 38px; min-height: 38px; border-radius: 14px; font-weight: 750; font-size: 1.1em; }
+.identity { padding: 2px 0; }
+.detail .avatar { min-width: 48px; min-height: 48px; border-radius: 18px; font-size: 1.3em; }
+.mint { color: #a2f2d9; background: #1e5a4c; }
+.periwinkle { color: #c5d8ff; background: #34476b; }
+.orchid { color: #f1ccff; background: #553961; }
+.peach { color: #ffdbc5; background: #694832; }
+.badge { padding: 3px 9px; border-radius: 9px; font-size: 0.86em; font-weight: 650; }
+.scheme { color: #b8e6df; background: #2c514b; }
+.siapi { color: #dfd5ff; background: #4b4066; }
+.protected { color: #ffdbb3; background: #60432a; }
+scrollbar slider { min-width: 5px; min-height: 5px; border-radius: 6px; }

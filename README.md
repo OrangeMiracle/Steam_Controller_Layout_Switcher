@@ -1,5 +1,15 @@
 # Steam 手柄方案手动切换器
 
+> ### 新增：Rust 版（Windows 与 Ubuntu 24.04 GNOME Wayland 共用 GTK4 界面）
+>
+> - **Windows x64**：解压 `dist/scs-windows-x64.zip`，运行 `bin/scs-desktop.exe`，需要 VC++ x64 运行库。**Ubuntu 24.04**：安装 `dist/scs_0.1.0_amd64.deb`。另有命令行 `scs`。
+> - 新增命令行、账号与路径隔离、部署保护与备份、手动交还。GNOME 无托盘时在窗口内操作，Ubuntu 桌面入口另带「交还给 Steam」动作。Linux 下基米包整行置灰，Windows 提供基米包静态映射与单键模式。
+> - Rust 版与下文 Python 版**功能不对等**，Python 版仍保留，下文内容原样保留。
+> - 已在 Ubuntu 24.04 容器的 Weston 13 原生 Wayland 下验收窗口、单实例、模拟 URI 与权限（非真实 GNOME 桌面，无硬件）。Windows 解压运行成功，未在干净机器上验证。真实 Steam、手柄与基米包均未验证。
+> - 完整说明、构建、测试与未验证项见 [RUST.md](RUST.md)。
+
+---
+
 基于 **Python 3.14 + Tkinter Canvas 自绘 + Win32 原生 API** 构建的轻量级 Steam 手柄配置手动切换与通用方案部署工具。采用 **Material 3 Expressive** 深色视觉设计，零第三方 UI 框架依赖、零全局快捷键钩子、空闲 0% CPU 占用。
 
 ---

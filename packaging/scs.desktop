@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Steam Controller Switcher
+Name[zh_CN]=Steam 手柄方案切换器
+Comment=Browse Steam Input layouts and return control to Steam
+Exec=scs-desktop
+Icon=input-gaming
+Categories=Utility;
+Terminal=false
+StartupNotify=true
+Actions=Release;
+
+[Desktop Action Release]
+Name=Return control to Steam
+Name[zh_CN]=交还给 Steam
+Exec=scs release

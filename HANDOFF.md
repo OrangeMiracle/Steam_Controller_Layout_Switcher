@@ -125,3 +125,4 @@
   - https://github.com/kyra-labs/m3exp-web
   - https://github.com/material-foundation/material-theme-builder
 - 不要强加其他需求。
+- 如果用户指定使用某个模型作为agent，听从用户的

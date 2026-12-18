@@ -1,4 +1,6 @@
 /build/
+/target/
+/desktop/target/
 /dist/
 /.pack-static-work/
 /.pack-pulse-work/
