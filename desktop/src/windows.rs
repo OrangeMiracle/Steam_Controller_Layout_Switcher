@@ -1,4 +1,6 @@
 use super::{Kind, Ui, TASK_DIED};
+#[path = "windows_tray.rs"]
+mod tray;
 use gtk::{gio, glib, prelude::*};
 use scs::guard::{Action, Guard};
 use std::{
@@ -7,8 +9,13 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
+pub(super) use tray::can_hide;
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0},
@@ -20,6 +27,23 @@ use windows_sys::Win32::{
 };
 
 const SHOW: PCWSTR = w!(r"Local\SteamControllerSwitcher_M3_ShowEvent");
+
+struct Activation {
+    event: OwnedHandle,
+    stopping: AtomicBool,
+}
+
+thread_local! {
+    static ACTIVATION: RefCell<Option<Arc<Activation>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn shutdown() {
+    tray::shutdown();
+    if let Some(listener) = ACTIVATION.with(|slot| slot.take()) {
+        listener.stopping.store(true, Ordering::Release);
+        unsafe { SetEvent(listener.event.as_raw_handle()) };
+    }
+}
 
 fn notify_existing() {
     // Only signal the window event. No Steam ownership is transferred.
@@ -41,18 +65,21 @@ fn notify_existing() {
 }
 
 fn listen(window: &gtk::ApplicationWindow) {
-    let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, SHOW) };
-    if raw.is_null() {
+    let Some(listener) = ACTIVATION.with(|slot| slot.borrow().clone()) else {
         return;
-    }
-    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    };
     let weak = glib::SendWeakRef::from(window.downgrade());
     // One process-lifetime waiter, asleep in the kernel between activations.
     // Access the GTK weak reference only on the main thread.
-    let _ = std::thread::Builder::new()
+    let waiter = std::thread::Builder::new()
         .name("show-window".into())
         .spawn(move || {
-            while unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
+            while unsafe { WaitForSingleObject(listener.event.as_raw_handle(), INFINITE) }
+                == WAIT_OBJECT_0
+            {
+                if listener.stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 let weak = weak.clone();
                 glib::idle_add_once(move || {
                     if let Some(window) = weak.upgrade() {
@@ -62,6 +89,10 @@ fn listen(window: &gtk::ApplicationWindow) {
                 });
             }
         });
+    if waiter.is_err() {
+        // Don't signal success to future launches if no waiter is running.
+        ACTIVATION.with(|slot| slot.take());
+    }
 }
 
 pub(super) fn instance() -> Option<impl Sized> {
@@ -79,6 +110,16 @@ pub(super) fn instance() -> Option<impl Sized> {
         if existing {
             notify_existing();
             return None;
+        }
+        // Queue a second launch even while GTK is still starting.
+        let event = CreateEventW(std::ptr::null(), 0, 0, SHOW);
+        if !event.is_null() {
+            ACTIVATION.with(|slot| {
+                slot.replace(Some(Arc::new(Activation {
+                    event: OwnedHandle::from_raw_handle(event),
+                    stopping: AtomicBool::new(false),
+                })))
+            });
         }
         Some(handle)
     }
@@ -104,6 +145,7 @@ fn save(path: &Path) -> Result<(), String> {
 
 pub(super) fn install(ui: &Rc<Ui>) {
     listen(&ui.window);
+    tray::install(ui);
     let path = settings()
         .and_then(|file| fs::read_to_string(file).ok())
         .map(|s| PathBuf::from(s.trim_end()))
@@ -185,14 +227,14 @@ fn preview(ui: Rc<Ui>, exe: PathBuf) {
 
 fn start(ui: Rc<Ui>, launch: scs::hajimi::Launch, root: PathBuf, exe: PathBuf) {
     ui.state.borrow_mut().epoch += 1;
-    let ownership = ui.next_ownership();
     let held = ui.held();
+    let guard_enabled = ui.preferences().launcher_compat && launch.mapped && held.is_some();
+    let ownership = ui.next_ownership();
     ui.set_launch_busy(true);
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
-            let mapped = launch.mapped;
             launch.start()?;
-            Ok((mapped && held.is_some()).then(|| Guard::new_with_held(&root, &exe, held)))
+            Ok(guard_enabled.then(|| Guard::new_with_held(&root, &exe, held)))
         })
         .await
         .unwrap_or_else(|_| Err::<_, String>(TASK_DIED.into()));
@@ -216,7 +258,10 @@ async fn monitor(owner: Weak<Ui>, ownership: u64, mut guard: Guard) {
     loop {
         glib::timeout_future(Duration::from_millis(500)).await;
         let Some(ui) = owner.upgrade() else { return };
-        if ui.ownership() != ownership || ui.state.borrow().closing {
+        if ui.ownership() != ownership
+            || ui.state.borrow().closing
+            || !ui.preferences().launcher_compat
+        {
             return;
         }
         // A refresh can replace the library without changing the held slot.
@@ -234,7 +279,10 @@ async fn monitor(owner: Weak<Ui>, ownership: u64, mut guard: Guard) {
             ui.message(Kind::Bad, "兼容守护异常终止。");
             return;
         };
-        // A manual release or a newer lock may have started during tick.
+        // A manual release, preferences change or a newer lock may have started during tick.
+        if ui.ownership() != ownership || !ui.preferences().launcher_compat {
+            return;
+        }
         match action {
             Action::None => guard = next,
             Action::Release => return ui.guard_release(ownership),

@@ -14,7 +14,7 @@ const HELP: &str = "Steam 手柄方案切换器
   release                请求交还控制权，无需先扫描游戏库
   deploy APPID --yes     写入自用SC 通用版及索引，不发送锁定请求
 
-也可设 SCS_STEAM_ROOT 和 SCS_ACCOUNT。未显式指定操作时仅离线读取。";
+目录优先级为 --root、SCS_STEAM_ROOT、设置中保存的目录、自动检测。--account 优先于 SCS_ACCOUNT。未显式指定操作时仅离线读取。";
 
 fn number(s: &str) -> Result<u32, String> {
     s.parse::<u32>()
@@ -69,6 +69,9 @@ fn run() -> Result<(), String> {
         .as_deref()
         .map(|s| number(s.to_str().ok_or("SCS_ACCOUNT 必须为数字")?))
         .transpose()?;
+    if root.is_none() {
+        root = scs::preferences::steam_root()?;
+    }
     let lib = scs::scan(root.as_deref(), account)?;
     if command == "status" {
         println!(

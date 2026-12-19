@@ -423,9 +423,53 @@ fn group(g: &mut Node, slots: &Slots) -> Result<(), String> {
     rewrite_bindings(g, dpad)
 }
 
+fn has_binding(node: &Node) -> bool {
+    node.iter().any(|(key, v)| match v {
+        Block(children) => has_binding(children),
+        Text(s) if key.eq_ignore_ascii_case("binding") => {
+            let mut parts = s.split(',').next().unwrap_or_default().split_whitespace();
+            let cmd = parts.next().unwrap_or_default();
+            !cmd.is_empty() && !cmd.eq_ignore_ascii_case("none") && parts.next().is_some()
+        }
+        _ => false,
+    })
+}
+
+fn has_output(map: &Node, slots: &Slots) -> bool {
+    map.iter().any(|(key, v)| {
+        let Block(g) = v else { return false };
+        if !key.eq_ignore_ascii_case("group")
+            || !slots
+                .names
+                .get(field(g, "id"))
+                .is_some_and(|desc| desc.ends_with(" active"))
+        {
+            return false;
+        }
+        match field(g, "mode").to_ascii_lowercase().as_str() {
+            "joystick_move" | "joystick_mouse" | "mouse_joystick" | "mouse" | "absolute_mouse" => {
+                true
+            }
+            "trigger"
+                if block(g, "settings").is_some_and(|settings| {
+                    matches!(field(settings, "output_trigger"), "1" | "2")
+                }) =>
+            {
+                true
+            }
+            _ => block(g, "inputs").is_some_and(has_binding),
+        }
+    })
+}
+
+/// Structural check only. SIAPI bindings need not be convertible to XInput.
+pub(crate) fn has_active_output(map: &Node) -> bool {
+    slots(map).is_ok_and(|groups| has_output(map, &groups))
+}
+
 const TITLE: &str = "自用SC (通用XInput)";
 
-fn build(source: &str, url: &str) -> Result<String, String> {
+fn build(source: &str, url: &str, title: &str) -> Result<String, String> {
     let mut tree = parse(source)?;
     let [(root, Block(map))] = tree.as_mut_slice() else {
         return Err("源布局应只有一个 controller_mappings 块".into());
@@ -480,7 +524,7 @@ fn build(source: &str, url: &str) -> Result<String, String> {
             "localization" => {
                 for (_, v) in body.iter_mut() {
                     if let Block(lang) = v {
-                        set(lang, "title", TITLE, true)?;
+                        set(lang, "title", title, true)?;
                     }
                 }
                 continue;
@@ -488,6 +532,9 @@ fn build(source: &str, url: &str) -> Result<String, String> {
             _ => {}
         }
         rewrite_bindings(body, false)?;
+    }
+    if !has_output(map, &slots) {
+        return Err("方案没有可用的活动按键或模拟输出，已取消转换".into());
     }
     let ts = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -500,7 +547,7 @@ fn build(source: &str, url: &str) -> Result<String, String> {
         .unwrap_or(map.len());
     let old = map.len();
     for (k, v) in [
-        ("title", TITLE),
+        ("title", title),
         ("url", url),
         ("export_type", "personal_local"),
         ("controller_type", "controller_triton"),
@@ -531,10 +578,15 @@ pub fn convert(source: &str, target: u32) -> Result<String, String> {
     build(
         source,
         &format!("autosave://config/{target}/controller_neptune.vdf"),
+        TITLE,
     )
 }
 
 pub fn convert_to(source: &str, dest: &Path) -> Result<String, String> {
+    named(source, dest, TITLE)
+}
+
+pub(crate) fn named(source: &str, dest: &Path, title: &str) -> Result<String, String> {
     if !dest.is_absolute() {
         return Err("目标必须为绝对路径".into());
     }
@@ -551,7 +603,7 @@ pub fn convert_to(source: &str, dest: &Path) -> Result<String, String> {
         return Err("无效或受保护的目标路径".into());
     }
     let path = dest.to_str().ok_or("目标路径不是 UTF-8")?;
-    build(source, &format!("autosave://{path}"))
+    build(source, &format!("autosave://{path}"), title)
 }
 
 #[cfg(test)]
@@ -588,6 +640,8 @@ mod tests {
     #[test]
     fn reject_invalid() {
         for bad in [
+            "controller_mappings {group {id 1 mode four_buttons} preset {group_source_bindings {1 \"button_diamond active\"}}}".to_string(),
+            SAMPLE.replace("switch active","switch inactive"),
             SAMPLE.replace("pad_r_thumb", "unknown"),
             SAMPLE.replace("pad_r_thumb", ""),
             SAMPLE.replace("id 1", "id 2"),

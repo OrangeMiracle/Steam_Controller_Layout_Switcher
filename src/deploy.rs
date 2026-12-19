@@ -9,10 +9,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "copy.rs"]
+pub mod copy;
+pub(crate) mod proxy;
 const LAYOUT: &str = "controller_neptune.vdf";
 const INDEX: &str = "configset_controller_neptune.vdf";
 
-fn check_target(id: u32) -> Result<(), String> {
+pub fn check_target(id: u32) -> Result<(), String> {
     match id {
         0 | 7 | 760 | 769 | 228980 | 241100 | 413080 | 413090 | 443510 | 2622380 => {
             Err(format!("禁止部署到 AppID {id}"))
@@ -64,7 +67,7 @@ fn shared_file(path: &Path) -> Result<bool, String> {
 
 // Check every existing component, including dangling links and Windows junctions.
 // Check the physical destination independently of the requested AppID.
-fn inspect(path: &Path, directory: bool) -> Result<bool, String> {
+pub(crate) fn inspect(path: &Path, directory: bool) -> Result<bool, String> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(format!("路径不是规范绝对路径 {}", path.display()));
     }
@@ -143,10 +146,10 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn unique(node: &Node, name: &str) -> Result<Option<usize>, String> {
-    let mut matches = node
-        .iter()
-        .enumerate()
-        .filter(|(_, (k, _))| k.eq_ignore_ascii_case(name));
+    let mut matches = node.iter().enumerate().filter(|(_, (k, _))| {
+        k.eq_ignore_ascii_case(name)
+            || (!name.is_ascii() && k.to_lowercase() == name.to_lowercase())
+    });
     let first = matches.next().map(|(i, _)| i);
     if matches.next().is_some() {
         return Err(format!("索引含有重复键 {name}"));
@@ -165,10 +168,17 @@ fn explicit_selection(key: &str, value: &Value) -> bool {
 // Device-specific FX references outrank Neptune, even when the referenced
 // workshop item is missing. Never change a device's own index to resolve this.
 fn check_device_overrides(cfg: &Path, target: u32) -> Result<(), String> {
-    let id = target.to_string();
+    check_overrides(cfg, &target.to_string())
+}
+
+fn check_overrides(cfg: &Path, target: &str) -> Result<(), String> {
     for file in fs::read_dir(cfg).map_err(|e| e.to_string())? {
         let file = file.map_err(|e| e.to_string())?;
         let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+        #[cfg(not(windows))]
+        if name == INDEX && file.file_name() != INDEX {
+            return Err("存在大小写不一致的 Neptune 索引，请先核对文件".into());
+        }
         if !name.starts_with("configset_fx") || !name.ends_with(".vdf") {
             continue;
         }
@@ -177,20 +187,19 @@ fn check_device_overrides(cfg: &Path, target: u32) -> Result<(), String> {
         };
         let tree = convert::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
             .map_err(|e| format!("无法核对设备索引 {name}，{e}"))?;
-        for (key, value) in &tree {
-            let Value::Block(entries) = value else {
-                continue;
+        let [(root, Value::Block(entries))] = tree.as_slice() else {
+            return Err(format!("设备索引格式错误 {name}"));
+        };
+        if !root.eq_ignore_ascii_case("controller_config") {
+            return Err(format!("设备索引根节点错误 {name}"));
+        }
+        if let Some(i) = unique(entries, target)? {
+            let Value::Block(fields) = &entries[i].1 else {
+                return Err(format!("设备索引游戏节点错误 {name}"));
             };
-            if !key.eq_ignore_ascii_case("controller_config") {
-                continue;
-            }
-            for (game, entry) in entries {
-                let Value::Block(fields) = entry else {
-                    continue;
-                };
-                if game == &id && fields.iter().any(|(k, v)| explicit_selection(k, v)) {
-                    return Err(format!("设备索引 {name} 中的工坊或模板布局优先于 {target} 的自动保存布局。请先在 Steam 中取消该选择。"));
-                }
+            check_fields(fields)?;
+            if fields.iter().any(|(k, v)| explicit_selection(k, v)) {
+                return Err(format!("设备索引 {name} 中的工坊或模板布局优先于 {target} 的自动保存布局。请先在 Steam 中取消该选择。"));
             }
         }
     }
@@ -199,6 +208,21 @@ fn check_device_overrides(cfg: &Path, target: u32) -> Result<(), String> {
 
 fn update_index(old: Option<&[u8]>, target: u32) -> Result<Option<String>, String> {
     check_target(target)?;
+    index_for(old, &target.to_string())
+}
+
+fn check_fields(fields: &Node) -> Result<(), String> {
+    for key in ["template", "workshop", "autosave"] {
+        if let Some(i) = unique(fields, key)? {
+            if !matches!(fields[i].1, Value::Text(_)) {
+                return Err(format!("索引 {key} 节点错误"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn index_for(old: Option<&[u8]>, id: &str) -> Result<Option<String>, String> {
     let mut tree = match old {
         Some(bytes) => convert::parse(std::str::from_utf8(bytes).map_err(|e| e.to_string())?)?,
         None => vec![("controller_config".into(), Value::Block(vec![]))],
@@ -210,23 +234,25 @@ fn update_index(old: Option<&[u8]>, target: u32) -> Result<Option<String>, Strin
     let Value::Block(games) = &mut tree[root].1 else {
         return Err("索引根节点错误".into());
     };
-    let id = target.to_string();
-    let i = match unique(games, &id)? {
+    let i = match unique(games, id)? {
         Some(i) => i,
         None => {
-            games.push((id, Value::Block(vec![])));
+            games.push((id.into(), Value::Block(vec![])));
             games.len() - 1
         }
     };
+    let renamed = games[i].0 != id;
+    games[i].0 = id.into();
     let Value::Block(game) = &mut games[i].1 else {
         return Err("索引游戏节点错误".into());
     };
+    check_fields(game)?;
     let previous_len = game.len();
     game.retain(|(k, v)| !explicit_selection(k, v));
     let cleared = previous_len != game.len();
     match unique(game, "autosave")? {
         Some(i) => match &mut game[i].1 {
-            Value::Text(v) if v == "1" && !cleared => return Ok(None),
+            Value::Text(v) if v == "1" && !cleared && !renamed => return Ok(None),
             Value::Text(v) => *v = "1".into(),
             _ => return Err("索引 autosave 节点错误".into()),
         },
@@ -338,18 +364,18 @@ fn prune(path: &Path) {
     }
 }
 
-fn check_account(lib: &Library) -> Result<(), String> {
-    let current = crate::resolve(Some(&lib.root), None)?;
-    if current.account != lib.account
-        || current.config != lib.config
-        || lib.account == 0
+pub(crate) fn check_account(lib: &Library) -> Result<(), String> {
+    crate::verify_account(lib)?;
+    if lib.account == 0
         || !lib.config.ends_with(format!(
             "steamapps/common/Steam Controller Configs/{}/config",
             lib.account
         ))
-        || !inspect(&lib.config, true)?
     {
         return Err("Steam 当前账号或配置库不一致，请重新扫描".into());
+    }
+    if !inspect(&lib.config, true)? {
+        return Err("已找到 Steam，但尚未生成手柄配置目录，请在 Steam 中保存布局后刷新".into());
     }
     Ok(())
 }
@@ -367,7 +393,9 @@ fn restore(path: &Path, old: Option<&[u8]>, written: &[u8]) -> Result<(), String
 /// Deploy the current account's original layout without changing Steam input ownership.
 pub fn deploy(lib: &Library, target: u32) -> Result<PathBuf, String> {
     check_target(target)?;
-    if !lib.games.iter().any(|g| g.id == target) {
+    if !lib.games.iter().any(|g| {
+        g.id == target && !g.shortcut && g.config_key.as_deref() == Some(&target.to_string())
+    }) {
         return Err("目标不在当前游戏库".into());
     }
     check_account(lib)?;
@@ -390,9 +418,56 @@ pub fn deploy(lib: &Library, target: u32) -> Result<PathBuf, String> {
         std::str::from_utf8(&source).map_err(|e| e.to_string())?,
         &dest,
     )?;
+    if inspect(
+        &cfg.join(target.to_string()).join(".sc_proxy_marker"),
+        false,
+    )? {
+        return Err("该游戏正在用作代理槽位".into());
+    }
+    write_layout(lib, target, &converted, None)
+}
+
+fn write_layout(
+    lib: &Library,
+    target: u32,
+    converted: &str,
+    expected: Option<Option<&[u8]>>,
+) -> Result<PathBuf, String> {
+    let cfg = &lib.config;
+    let dest = cfg.join(target.to_string()).join(LAYOUT);
+    let index = cfg.join(INDEX);
     let old = read(&dest)?;
+    if expected.is_some_and(|e| e != old.as_deref()) {
+        return Err("代理布局已被修改".into());
+    }
     let previous = read(&index)?;
+    if let Some(before) = expected {
+        proxy::available(lib, target, before.is_some())?;
+    }
     let update = update_index(previous.as_deref(), target)?;
+    commit(
+        lib,
+        &target.to_string(),
+        converted,
+        old.as_deref(),
+        previous.as_deref(),
+        update.as_deref(),
+        || Ok(()),
+    )
+}
+
+fn commit(
+    lib: &Library,
+    key: &str,
+    converted: &str,
+    old: Option<&[u8]>,
+    previous: Option<&[u8]>,
+    update: Option<&str>,
+    validate: impl Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let cfg = &lib.config;
+    let dest = cfg.join(key).join(LAYOUT);
+    let index = cfg.join(INDEX);
     let pending = update
         .as_ref()
         .map(|s| stage(&index, s.as_bytes()))
@@ -403,24 +478,29 @@ pub fn deploy(lib: &Library, target: u32) -> Result<PathBuf, String> {
     }
     let layout = stage(&dest, converted.as_bytes())?;
     check_account(lib)?;
-    unchanged(&index, previous.as_deref())?;
-    backup(&dest, old.as_deref())?;
+    unchanged(&index, previous)?;
+    backup(&dest, old)?;
     if pending.is_some() {
-        backup(&index, previous.as_deref())?;
+        backup(&index, previous)?;
     }
-    replace(layout, &dest, old.as_deref())?;
+    validate()?;
+    replace(layout, &dest, old)?;
     let result = check_account(lib)
-        .and_then(|_| check_device_overrides(cfg, target))
+        .and_then(|_| unchanged(&dest, Some(converted.as_bytes())))
+        .and_then(|_| check_overrides(cfg, key))
         .and_then(|_| match pending {
-            Some(tmp) => replace(tmp, &index, previous.as_deref()),
-            None => unchanged(&index, previous.as_deref()),
+            Some(tmp) => replace(tmp, &index, previous),
+            None => unchanged(&index, previous),
         });
     if let Err(e) = result {
-        return match restore(&dest, old.as_deref(), converted.as_bytes()) {
+        return match restore(&dest, old, converted.as_bytes()) {
             Ok(()) => Err(format!("{e}，已回滚布局")),
             Err(err) => Err(format!("{e}，回滚失败，请检查备份。{err}")),
         };
     }
+    unchanged(&dest, Some(converted.as_bytes()))
+        .and_then(|_| unchanged(&index, update.map(str::as_bytes).or(previous)))
+        .map_err(|e| format!("写入后文件已被修改，请检查 Steam 和备份。{e}"))?;
     prune(&dest);
     if update.is_some() {
         prune(&index);

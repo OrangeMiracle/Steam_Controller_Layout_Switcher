@@ -1,4 +1,5 @@
 //! Shared GTK view. All dynamic text comes from plain labels, never markup.
+use super::panels::{Drawer, Settings};
 use super::{GameRow, Ui};
 use gtk::{glib, pango::EllipsizeMode, prelude::*, Align, Orientation, PolicyType};
 
@@ -8,7 +9,7 @@ pub(super) fn column(spacing: i32, class: &str) -> gtk::Box {
     b
 }
 
-fn line(spacing: i32) -> gtk::Box {
+pub(super) fn line(spacing: i32) -> gtk::Box {
     gtk::Box::new(Orientation::Horizontal, spacing)
 }
 
@@ -27,7 +28,7 @@ pub(super) fn wrapped(text: &str, class: &str) -> gtk::Label {
     l
 }
 
-fn clipped(text: &str, class: &str) -> gtk::Label {
+pub(super) fn clipped(text: &str, class: &str) -> gtk::Label {
     let l = label(text, class);
     l.set_ellipsize(EllipsizeMode::End);
     l.set_max_width_chars(1);
@@ -90,7 +91,7 @@ fn controller_mark() -> gtk::DrawingArea {
     mark
 }
 
-fn badge(text: &str, style: &str) -> gtk::Label {
+pub(super) fn badge(text: &str, style: &str) -> gtk::Label {
     let l = label(text, style);
     l.add_css_class("badge");
     l.set_valign(Align::Center);
@@ -118,9 +119,13 @@ fn bind_avatar(l: &gtk::Label, g: &scs::Game) {
     l.set_css_classes(&["avatar", colors[g.id as usize % colors.len()]]);
 }
 
-fn game_factory() -> gtk::SignalListItemFactory {
+pub(super) fn game_factory(
+    selection: &gtk::SingleSelection,
+    target_picker: bool,
+) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
+    let selection = selection.downgrade();
+    factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let row = line(10);
         let text = column(3, "row-copy");
@@ -128,10 +133,23 @@ fn game_factory() -> gtk::SignalListItemFactory {
         text.append(&clipped("", "caption"));
         row.append(&avatar());
         row.append(&text);
+        let quick = button("", "", "scheme-shortcut");
+        quick.set_child(Some(&badge("", "multi")));
+        quick.set_tooltip_text(Some("打开此游戏的方案侧栏"));
+        quick.update_property(&[gtk::accessible::Property::Label("选择方案")]);
+        let item_ref = item.downgrade();
+        let weak = selection.clone();
+        quick.connect_clicked(move |b| {
+            if let (Some(selection), Some(item)) = (weak.upgrade(), item_ref.upgrade()) {
+                selection.set_selected(item.position());
+                let _ = b.activate_action("win.schemes", None);
+            }
+        });
+        row.append(&quick);
         row.append(&badge("", "scheme"));
         item.set_child(Some(&row));
     });
-    factory.connect_bind(|_, obj| {
+    factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let Some(data) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
             return;
@@ -156,8 +174,20 @@ fn game_factory() -> gtk::SignalListItemFactory {
             } else {
                 "未安装"
             });
-        sub.set_text(&format!("{}   ·   {title}", g.id));
-        let (tag, style) = if super::protected(g.id) {
+        let kind = if g.shortcut { "非 Steam   ·   " } else { "" };
+        sub.set_text(&format!("{kind}{}   ·   {title}", g.id));
+        let quick = status.prev_sibling().unwrap();
+        quick.set_visible(!target_picker && data.schemes > 1);
+        if let Some(count) = quick.first_child().and_downcast::<gtk::Label>() {
+            count.set_text(&format!("{} 套  ›", data.schemes));
+        }
+        let (tag, style) = if target_picker {
+            if g.layout.is_some() {
+                ("已有布局", "scheme")
+            } else {
+                ("无当前布局", "multi")
+            }
+        } else if super::protected(g.id) {
             ("受保护", "protected")
         } else if g.layout.as_ref().is_some_and(|l| l.siapi) {
             ("SIAPI", "siapi")
@@ -168,19 +198,22 @@ fn game_factory() -> gtk::SignalListItemFactory {
         };
         status.set_css_classes(&["badge", style]);
         status.set_text(tag);
-        status.set_visible(!tag.is_empty());
+        status.set_visible(!tag.is_empty() && (target_picker || data.schemes <= 1));
     });
     factory
 }
 
 pub(super) struct Browser {
     pub panel: gtk::Box,
+    pub list: gtk::ListView,
     pub plans: gtk::ToggleButton,
     pub all: gtk::ToggleButton,
     pub search: gtk::SearchEntry,
     pub count: gtk::Label,
     pub stack: gtk::Stack,
     pub empty: gtk::Label,
+    pub choose_directory: gtk::Button,
+    pub show_library: gtk::Button,
 }
 
 impl Browser {
@@ -203,15 +236,18 @@ impl Browser {
         head.append(&count);
         panel.append(&head);
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("搜索游戏、方案或 AppID")
+            .placeholder_text("搜索游戏、软件、方案或 AppID")
             .width_chars(8)
             .hexpand(true)
             .build();
         search.add_css_class("game-search");
-        search.set_tooltip_text(Some("搜索游戏名称、方案或 AppID  (Ctrl+F)"));
+        search.set_tooltip_text(Some("搜索游戏、非 Steam 软件、方案或 AppID  (Ctrl+F)"));
         panel.append(&search);
 
-        let list = gtk::ListView::new(Some(selection.clone()), Some(game_factory()));
+        let list = gtk::ListView::new(
+            Some(selection.clone()),
+            Some(game_factory(selection, false)),
+        );
         list.add_css_class("games");
         let scroll = gtk::ScrolledWindow::builder()
             .child(&list)
@@ -223,22 +259,55 @@ impl Browser {
         empty.set_xalign(0.5);
         empty.set_valign(Align::Center);
         let stack = gtk::Stack::new();
-        stack.set_transition_type(gtk::StackTransitionType::None);
+        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        stack.set_transition_duration(150);
         stack.set_vexpand(true);
         stack.set_size_request(-1, 163);
-        stack.add_named(&empty, Some("empty"));
+        let placeholder = column(14, "empty");
+        placeholder.set_valign(Align::Center);
+        placeholder.append(&empty);
+        let choose_directory = button("folder-open-symbolic", "选择 Steam 目录", "picker");
+        choose_directory.set_halign(Align::Center);
+        choose_directory.set_visible(false);
+        placeholder.append(&choose_directory);
+        let show_library = button("", "查看游戏库  ›", "picker");
+        show_library.set_halign(Align::Center);
+        show_library.set_visible(false);
+        placeholder.append(&show_library);
+        stack.add_named(&placeholder, Some("empty"));
         stack.add_named(&scroll, Some("list"));
         panel.append(&stack);
         Self {
             panel,
+            list,
             plans,
             all,
             search,
             count,
             stack,
             empty,
+            choose_directory,
+            show_library,
         }
     }
+}
+
+pub(super) const LOOKUP_HINT: &str =
+    "无需安装游戏。切换器不写入、不锁定。Steam 可能同步个人或官方布局，遇到云冲突请勿覆盖。";
+
+pub(super) fn layout_actions(lock: &gtk::Button) -> (gtk::Box, gtk::Button) {
+    let actions = line(8);
+    let lookup = button("", "查找 Steam 布局", "picker");
+    let client = if cfg!(target_os = "linux") {
+        "系统默认的 Steam 客户端可能与手选目录不同。"
+    } else {
+        ""
+    };
+    lookup.set_tooltip_text(Some(&format!("{LOOKUP_HINT}{client}  (Ctrl+Shift+L)")));
+    lock.set_hexpand(true);
+    actions.append(&lookup);
+    actions.append(lock);
+    (actions, lookup)
 }
 
 pub(super) struct Detail {
@@ -250,6 +319,10 @@ pub(super) struct Detail {
     layout: gtk::Label,
     path: gtk::Label,
     pub lock: gtk::Button,
+    pub lookup: gtk::Button,
+    pub lookup_hint: gtk::Label,
+    pub schemes: gtk::Button,
+    count: gtk::Label,
     pub deploy: gtk::Button,
     hint: gtk::Label,
 }
@@ -275,17 +348,31 @@ impl Detail {
         path.set_ellipsize(EllipsizeMode::Middle);
         path.set_selectable(true);
         let card = column(5, "layout-card");
-        card.append(&label("Steam 输入方案", "eyebrow"));
+        let bar = line(8);
+        let heading = label("Steam 当前布局", "eyebrow");
+        heading.set_hexpand(true);
+        let count = label("", "strong");
+        let schemes = button("", "选择方案  ›", "picker");
+        schemes.set_tooltip_text(Some("选择一套方案，锁定或复制给其他游戏和软件  (Ctrl+L)"));
+        bar.append(&heading);
+        bar.append(&count);
+        bar.append(&schemes);
+        card.append(&bar);
         card.append(&layout);
         card.append(&path);
         panel.append(&card);
 
         let lock = button("changes-prevent-symbolic", "锁定此方案", "primary");
+        let (actions, lookup) = layout_actions(&lock);
+        let lookup_hint = wrapped(LOOKUP_HINT, "caption");
+        lookup_hint.set_lines(3);
+        lookup_hint.set_ellipsize(EllipsizeMode::End);
         let deploy = button("document-save-as-symbolic", "转换并部署「自用SC」", "tonal");
         let hint = wrapped("", "caption");
         hint.set_valign(Align::End);
         hint.set_vexpand(true);
-        panel.append(&lock);
+        panel.append(&actions);
+        panel.append(&lookup_hint);
         panel.append(&hint);
         panel.append(&deploy);
         Self {
@@ -297,19 +384,30 @@ impl Detail {
             layout,
             path,
             lock,
+            lookup,
+            lookup_hint,
+            count,
+            schemes,
             deploy,
             hint,
         }
     }
 
-    pub fn show(&self, game: Option<&scs::Game>) {
+    pub fn show(&self, game: Option<&scs::Game>, count: usize) {
+        self.lookup_hint.set_text(LOOKUP_HINT);
+        self.lookup_hint.set_tooltip_text(None);
+        self.lookup_hint.set_visible(game.is_some());
+        self.count.set_text(&format!("{count} 套"));
+        self.count.set_visible(count > 0);
         let read_only = game.is_some_and(|g| super::protected(g.id));
         self.protected.set_visible(read_only);
         self.letter.set_visible(game.is_some());
         if let Some(g) = game {
             bind_avatar(&self.letter, g);
             display(&self.title, &g.name);
-            let installed = if g.installed {
+            let installed = if g.shortcut {
+                "非 Steam 快捷方式"
+            } else if g.installed {
                 "已安装"
             } else {
                 "未安装"
@@ -342,15 +440,26 @@ impl Detail {
             display(
                 &self.layout,
                 if game.is_some() {
-                    "尚无本地方案"
+                    "未检测到当前布局"
                 } else {
                     "—"
                 },
             );
-            display(&self.path, "仅可锁定已有的本地方案");
+            display(
+                &self.path,
+                if count > 0 {
+                    "可从关联方案中选择"
+                } else {
+                    "可点击「选择方案」检查关联布局"
+                },
+            );
         }
         self.hint.set_text(if read_only {
             "原始方案受保护，可锁定，禁止写入。"
+        } else if game.is_some_and(|g| g.config_key.is_none()) {
+            "配置目录冲突或名称不安全。请在 Steam 修改快捷方式名称后刷新。"
+        } else if game.is_some_and(|g| g.shortcut) {
+            "非 Steam 软件请通过「选择方案」中的「复制到…」接收其他游戏的布局。"
         } else {
             "部署会写入纯 XInput 方案，并备份已有文件。"
         });
@@ -402,7 +511,7 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
         .application(app)
         .title("Steam 手柄方案切换器")
         .default_width(1000)
-        .default_height(680)
+        .default_height(720)
         .icon_name("input-gaming")
         .build();
     let header = gtk::HeaderBar::new();
@@ -415,6 +524,8 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
     let refresh = button("view-refresh-symbolic", "刷新", "quiet");
     refresh.set_tooltip_text(Some("刷新游戏库、设备和日志  (F5)"));
     header.pack_end(&refresh);
+    let settings = Settings::new();
+    header.pack_end(&settings.open);
     window.set_titlebar(Some(&header));
 
     let body = column(12, "body");
@@ -422,28 +533,46 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
     hero.add_css_class("hero");
     let glyph = controller_mark();
     let summary = column(4, "summary");
-    let status = clipped("本次未锁定方案", "headline");
-    let device = clipped("正在读取设备…", "subtle");
-    summary.append(&status);
+    let heading = line(14);
+    let status = label("Steam 控制", "headline");
+    status.set_tooltip_text(Some(super::REQUEST_HINT));
+    let control_detail = clipped("", "subtle");
+    heading.append(&status);
+    heading.append(&control_detail);
+    let device = wrapped("正在读取设备…", "subtle");
+    device.set_hexpand(true);
+    device.set_lines(3);
+    device.set_ellipsize(EllipsizeMode::End);
+    summary.append(&heading);
     summary.append(&device);
+    let retest = button("", "重测手柄", "quiet");
+    retest.set_tooltip_text(Some("只重新检测手柄连接和电量，不中断布局查找"));
     let release = button("changes-allow-symbolic", "交还给 Steam", "release");
     release.set_tooltip_text(Some("发送交还控制权请求，扫描失败时也可使用"));
     hero.append(&glyph);
     hero.append(&summary);
+    hero.append(&retest);
     hero.append(&release);
+    let force_exit = button("", "强制退出", "danger");
+    force_exit.set_visible(false);
+    hero.append(&force_exit);
     body.append(&hero);
+    let control_card = hero.clone();
 
     let browser = Browser::new(selection);
     let detail = Detail::new();
     let split = line(12);
-    split.set_homogeneous(true);
     split.set_vexpand(true);
     split.append(&browser.panel);
-    split.append(&detail.panel);
+    let drawer = Drawer::new(&detail.panel);
+    split.append(&drawer.stack);
     let launcher = Launcher::new();
 
     // Reflow only when crossing a breakpoint. No tick callbacks or resize timers.
     let launcher_panel = launcher.panel.clone();
+    let drawer_actions = drawer.actions.clone();
+    let columns = (browser.panel.clone(), drawer.stack.clone());
+    let directory_row = settings.directory.row.clone();
     let content = column(12, "workspace");
     content.append(&split);
     content.append(&launcher.panel);
@@ -452,9 +581,17 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
         .hscrollbar_policy(PolicyType::Automatic)
         .vexpand(true)
         .build();
-    body.append(&scroll);
+    let pages = gtk::Stack::new();
+    pages.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
+    pages.set_transition_duration(260);
+    pages.add_named(&scroll, Some("home"));
+    pages.add_named(&settings.panel, Some("settings"));
+    body.append(&pages);
     window.connect_realize(move |w| {
         if let Some(surface) = w.surface() {
+            let directory = directory_row.clone();
+            let actions = drawer_actions.clone();
+            let (left, right) = columns.clone();
             let (split, launcher, hero, glyph, title) = (
                 split.clone(),
                 launcher_panel.clone(),
@@ -463,7 +600,25 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
                 title.clone(),
             );
             surface.connect_layout(move |_, width, _| {
-                let compact = width < 790;
+                // A hidden drawer also sets the minimum width of its GtkStack.
+                // Allow unequal columns before switching to a single column.
+                // Reserve the body padding, gap and space for window borders.
+                let available = width - 64;
+                let action_orientation = if available < 480 {
+                    Orientation::Vertical
+                } else {
+                    Orientation::Horizontal
+                };
+                if actions.orientation() != action_orientation {
+                    actions.set_orientation(action_orientation);
+                }
+                let left_min = left.measure(Orientation::Horizontal, -1).0;
+                let right_min = right.measure(Orientation::Horizontal, -1).0;
+                let compact = width < 850 || available < left_min + right_min;
+                let equal = !compact && available >= 2 * left_min.max(right_min);
+                if split.is_homogeneous() != equal {
+                    split.set_homogeneous(equal);
+                }
                 let orientation = if compact {
                     Orientation::Vertical
                 } else {
@@ -471,10 +626,10 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
                 };
                 if split.orientation() != orientation {
                     split.set_orientation(orientation);
-                    split.set_homogeneous(!compact);
                     launcher.set_orientation(orientation);
+                    directory.set_orientation(orientation);
                 }
-                let hero_orientation = if width < 480 {
+                let hero_orientation = if width < 580 {
                     Orientation::Vertical
                 } else {
                     Orientation::Horizontal
@@ -482,7 +637,7 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
                 if hero.orientation() != hero_orientation {
                     hero.set_orientation(hero_orientation);
                 }
-                glyph.set_visible(width >= 520);
+                glyph.set_visible(width >= 710);
                 title.set_visible(width >= 650);
             });
         }
@@ -497,16 +652,23 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
     window.set_child(Some(&body));
     Ui {
         window,
+        hero: control_card,
         status,
+        control_detail,
         device,
+        retest,
         account,
         refresh,
         release,
+        force_exit,
         notice,
         logs,
         launcher,
         browser,
         detail,
+        pages,
+        settings,
+        drawer,
         selection: selection.clone(),
         state: Default::default(),
     }

@@ -1,6 +1,11 @@
 //! Steam 手柄方案切换器 — shared GTK desktop entry point.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod copy;
+mod device;
+mod directory;
+mod lookup;
+mod panels;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod port;
@@ -10,7 +15,8 @@ mod port;
 mod widgets;
 
 use gtk::{gdk, gio, glib, prelude::*};
-use scs::{Game, Library};
+use panels::{Drawer, Settings};
+use scs::{preferences::Preferences, Game, Library};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 use widgets::{button, column, display, wrapped, Browser, Detail, Launcher};
 
@@ -19,7 +25,7 @@ const IDLE_NOTICE: &str = "锁定与交还仅发送请求，请在 Steam 中确�
 type Confirmation<'a> = (&'a str, Box<dyn FnOnce()>);
 
 fn protected(id: u32) -> bool {
-    matches!(id, 2_622_380 | 413_080)
+    scs::deploy::check_target(id).is_err()
 }
 
 // One copy of the library across GTK's virtual list and background jobs.
@@ -27,6 +33,7 @@ struct GameRow {
     lib: Arc<Library>,
     index: usize,
     search: String,
+    schemes: usize,
 }
 
 impl GameRow {
@@ -39,6 +46,8 @@ struct Scan {
     lib: Arc<Library>,
     rows: Vec<GameRow>,
     loaded: Option<String>,
+    warning: Option<String>,
+    missing_config: bool,
 }
 
 fn scan() -> Result<Scan, String> {
@@ -46,6 +55,9 @@ fn scan() -> Result<Scan, String> {
     lib.games
         .sort_by_cached_key(|g| (!g.installed, g.name.to_lowercase(), g.id));
     let loaded = scs::last_loaded(&lib.root);
+    let missing_config = lib.config.try_exists().is_ok_and(|exists| !exists);
+    let counts = scs::scheme_counts(&lib);
+    let warning = counts.as_ref().err().cloned();
     let lib = Arc::new(lib);
     let rows = lib
         .games
@@ -58,10 +70,22 @@ fn scan() -> Result<Scan, String> {
                 lib: lib.clone(),
                 index,
                 search,
+                schemes: counts
+                    .as_ref()
+                    .ok()
+                    .and_then(|map| map.get(&g.id))
+                    .copied()
+                    .unwrap_or_else(|| usize::from(g.layout.is_some())),
             }
         })
         .collect();
-    Ok(Scan { lib, rows, loaded })
+    Ok(Scan {
+        lib,
+        rows,
+        loaded,
+        warning,
+        missing_config,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -76,29 +100,104 @@ enum Job {
     Lock,
     Release,
     Deploy,
+    Copy,
+    PickDirectory,
+    SaveDirectory,
+}
+
+// Steam's URI handler does not acknowledge actual controller input. Keep
+// the dispatch state independent of both connected devices and game selection.
+const REQUEST_HINT: &str = "仅显示本次接管请求状态，实际输入请在游戏中确认。";
+
+async fn control_request<T: Send + 'static>(
+    request: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let result = gio::spawn_blocking(request)
+        .await
+        .unwrap_or_else(|_| Err(TASK_DIED.into()));
+    // Fast URI handlers often finish before GTK paints even one frame.
+    if let Some(rest) = Duration::from_millis(420).checked_sub(started.elapsed()) {
+        glib::timeout_future(rest).await;
+    }
+    result
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Closing {
+    Wait,
+    Release,
+    Exit,
+}
+
+#[derive(Clone)]
+struct Held {
+    game: u32,
+    dispatch: u32,
+    title: String,
+    scheme: Option<String>,
 }
 
 #[derive(Default)]
 struct State {
     library: Option<Arc<Library>>,
-    device_details: String,
+    directory: directory::Source,
+    directory_notice: Option<(Kind, String)>,
+    devices: device::Monitor,
     loaded: Option<String>,
     scan_error: Option<String>,
+    missing_config: bool,
     scanning: bool,
+    lookup: Option<lookup::Lookup>,
+    follow: Option<lookup::Follow>,
     job: Option<Job>,
     // Only a completed dispatch from this window can establish ownership.
-    held: Option<(u32, String)>,
+    held: Option<Held>,
     idle_status: Option<&'static str>,
     // A refresh invalidates launch previews, but a guard must survive F5.
     epoch: u64,
     ownership: u64,
     closing: bool,
+    close_timer: Option<glib::SourceId>,
+    slow_exit: bool,
+    exiting: bool,
+    tray_available: bool,
+    prefs: Preferences,
     launch_busy: bool,
     has_launcher: bool,
     events: VecDeque<String>,
 }
 
 impl State {
+    fn control(&self) -> (&'static str, &'static str) {
+        match self.job {
+            Some(Job::Lock) => ("获取接管权限中", "pending"),
+            Some(Job::Release) => ("归还接管权限中", "pending"),
+            _ if self.held.is_some() => ("软件接管", "owned"),
+            _ => match self.idle_status {
+                Some(exception) => (exception, "pending"),
+                None => ("Steam 控制", "steam"),
+            },
+        }
+    }
+
+    fn closing_action(&self) -> Closing {
+        // Selecting a folder has no side effects or ownership. A tray exit
+        // may cancel the native picker, but must wait for any pending commit.
+        if self.job == Some(Job::PickDirectory) {
+            Closing::Exit
+        } else if self.job.is_some() || self.launch_busy {
+            Closing::Wait
+        } else if self.held.is_none() || !self.prefs.release_on_exit {
+            Closing::Exit
+        } else if self.scanning {
+            Closing::Wait
+        } else {
+            Closing::Release
+        }
+    }
+
     fn scanned_account(&mut self, next: Option<&Library>) -> bool {
         if let (Some(old), Some(new)) = (self.library.as_ref(), next) {
             if old.account == new.account && old.root == new.root && old.config == new.config {
@@ -108,8 +207,9 @@ impl State {
         // /0 acts on the active Steam client. Never carry a previous account's
         // automatic release across a change or an unverified scan.
         self.ownership += 1;
-        self.held = None;
-        self.idle_status = None;
+        if self.held.take().is_some() || self.idle_status.is_some() {
+            self.idle_status = Some("控制权待确认");
+        }
         self.events.clear();
         false
     }
@@ -131,14 +231,21 @@ struct Ui {
     window: gtk::ApplicationWindow,
     account: gtk::Label,
     refresh: gtk::Button,
+    hero: gtk::Box,
     status: gtk::Label,
+    control_detail: gtk::Label,
     device: gtk::Label,
+    retest: gtk::Button,
     release: gtk::Button,
+    force_exit: gtk::Button,
     browser: Browser,
     detail: Detail,
     launcher: Launcher,
     notice: gtk::Label,
     logs: gtk::Button,
+    pages: gtk::Stack,
+    settings: Settings,
+    drawer: Drawer,
     selection: gtk::SingleSelection,
     state: RefCell<State>,
 }
@@ -148,22 +255,53 @@ impl Ui {
         let model = gtk::FilterListModel::new(None::<gio::ListStore>, None::<gtk::CustomFilter>);
         let selection = gtk::SingleSelection::new(Some(model));
         let ui = Rc::new(widgets::build(app, &selection));
+        ui.load_preferences();
         ui.connect();
         ui.filter();
         ui.selection_changed();
         port::install(&ui);
+        #[cfg(target_os = "linux")]
+        ui.watch_devices();
         ui.window.present();
         ui.refresh();
+        let weak = Rc::downgrade(&ui);
+        ui.window.connect_is_active_notify(move |window| {
+            if window.is_active() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.recheck_device();
+                    ui.returned_to_layout();
+                }
+            }
+        });
         ui
     }
 
     fn connect(self: &Rc<Self>) {
+        self.connect_panels();
         for (button, callback) in [
             (&self.refresh, Self::refresh as fn(&Rc<Self>)),
+            (&self.retest, Self::recheck_device),
             (&self.release, Self::release),
+            (&self.force_exit, Self::ask_force_exit),
             (&self.detail.lock, Self::lock),
+            (&self.detail.lookup, Self::find_layout),
+            (&self.drawer.lookup, Self::find_layout),
             (&self.detail.deploy, Self::ask_deploy),
             (&self.logs, Self::show_logs),
+            (&self.settings.open, Self::show_settings),
+            (&self.settings.back, Self::home),
+            (&self.settings.quit, Self::quit),
+            (&self.settings.choose, Self::open_schemes),
+            (&self.settings.directory.choose, Self::pick_directory),
+            (&self.settings.directory.reset, Self::reset_directory),
+            (&self.browser.choose_directory, Self::pick_directory),
+            (&self.browser.show_library, |ui: &Rc<Self>| {
+                ui.browser.all.set_active(true)
+            }),
+            (&self.detail.schemes, Self::open_schemes),
+            (&self.drawer.back, Self::close_drawer),
+            (&self.drawer.lock, Self::lock_scheme),
+            (&self.drawer.copy, Self::copy_scheme),
         ] {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -175,9 +313,15 @@ impl Ui {
         for (name, callback) in [
             ("refresh", Self::refresh as fn(&Rc<Self>)),
             ("find", |ui: &Rc<Self>| {
+                ui.home();
                 ui.browser.search.grab_focus();
             }),
-            ("close", |ui: &Rc<Self>| ui.window.close()),
+            ("settings", Self::show_settings),
+            ("directory", Self::pick_directory),
+            ("schemes", Self::open_schemes),
+            ("find-layout", Self::find_layout),
+            ("back", Self::back),
+            ("close", Self::quit),
         ] {
             let action = gio::SimpleAction::new(name, None);
             let weak = Rc::downgrade(self);
@@ -203,7 +347,11 @@ impl Ui {
         let weak = Rc::downgrade(self);
         self.selection.connect_selected_item_notify(move |_| {
             if let Some(ui) = weak.upgrade() {
-                ui.selection_changed();
+                // Replacing the store can briefly select its first row. Wait
+                // for scanned() to restore the original game and drawer once.
+                if !ui.state.borrow().scanning {
+                    ui.selection_changed();
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -224,8 +372,13 @@ impl Ui {
             .map(|o| o.borrow::<GameRow>().game().clone())
     }
 
-    fn selection_changed(&self) {
-        self.detail.show(self.selected().as_ref());
+    fn selection_changed(self: &Rc<Self>) {
+        self.cancel_lookup();
+        let count = self.selected_count();
+        self.detail.show(self.selected().as_ref(), count);
+        if self.drawer.is_open() {
+            self.read_schemes();
+        }
         self.sync();
     }
 
@@ -237,7 +390,7 @@ impl Ui {
                 .downcast_ref::<glib::BoxedAnyObject>()
                 .unwrap()
                 .borrow::<GameRow>();
-            (!plans || row.game().layout.is_some()) && row.search.contains(&search)
+            (!plans || row.schemes > 0) && row.search.contains(&search)
         });
         self.model().set_filter(Some(&filter));
         self.show_results();
@@ -250,6 +403,15 @@ impl Ui {
         let searching = !b.search.text().trim().is_empty();
         b.count.set_visible(searching && !st.scanning);
         b.count.set_text(&format!("匹配 {count} 项"));
+        b.choose_directory
+            .set_visible(!st.scanning && st.scan_error.is_some());
+        b.show_library.set_visible(
+            !st.scanning
+                && b.plans.is_active()
+                && count == 0
+                && st.library.as_ref().is_some_and(|lib| !lib.games.is_empty()),
+        );
+        let guidance;
         let empty = if st.scanning {
             "正在读取 Steam 游戏库…"
         } else if let Some(reason) = st.scan_error.as_deref() {
@@ -259,8 +421,11 @@ impl Ui {
             return;
         } else if searching {
             "没有匹配项，请更换关键词或切换到游戏库。"
+        } else if st.missing_config {
+            guidance = format!("已找到 Steam\n{}\n\n当前账号尚未生成手柄布局目录。可在游戏库中选中游戏，点击「查找 Steam 布局」。",st.library.as_ref().map_or(String::new(),|lib| lib.root.display().to_string()));
+            &guidance
         } else if b.plans.is_active() {
-            "未找到本地方案，请切换到游戏库选择部署目标。"
+            "未找到本地方案。请切换到游戏库，选择游戏并查找 Steam 布局。"
         } else {
             "当前账号的游戏库为空。"
         };
@@ -269,45 +434,54 @@ impl Ui {
     }
 
     fn refresh(self: &Rc<Self>) {
+        self.refresh_target(None);
+    }
+
+    fn refresh_target(self: &Rc<Self>, target: Option<u32>) {
         {
             let mut st = self.state.borrow_mut();
             if st.scanning || st.job.is_some() || st.launch_busy || st.closing {
                 return;
             }
             st.scanning = true;
+            st.directory_notice = None;
             st.epoch += 1;
         }
+        self.cancel_lookup();
+        self.recheck_device();
         self.show_results();
         self.sync();
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let (device, result) = gio::spawn_blocking(|| (scs::device_status(), scan()))
+            let (source, result) = gio::spawn_blocking(|| (directory::Source::read(), scan()))
                 .await
-                .unwrap_or_else(|_| ("设备检测失败".into(), Err(TASK_DIED.into())));
-            // Keep OS diagnostics in the detail view, away from the main status.
-            let summary = if device.starts_with("无法读取 HID 设备") {
-                "无法读取手柄设备，请查看「状态与日志」"
-            } else {
-                &device
-            };
-            ui.device.set_text(summary);
-            ui.device.set_tooltip_text(Some(&device));
-            ui.state.borrow_mut().device_details = device;
-            ui.scanned(result);
+                .unwrap_or_else(|_| (directory::Source::Unknown, Err(TASK_DIED.into())));
+            ui.state.borrow_mut().directory = source;
+            ui.scanned(result, target);
         });
     }
 
-    fn scanned(&self, result: Result<Scan, String>) {
+    fn scanned(self: &Rc<Self>, result: Result<Scan, String>, target: Option<u32>) {
+        if self.state.borrow().exiting {
+            return;
+        }
         let old_id = self.selected().map(|g| g.id);
+        let scheme = self.drawer.selected_id();
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let mut restore = false;
         match result {
-            Ok(Scan { lib, rows, loaded }) => {
+            Ok(Scan {
+                lib,
+                rows,
+                loaded,
+                warning,
+                missing_config,
+            }) => {
                 let account = format!("账号  {}", lib.account);
                 self.account.set_text(&account);
                 self.account
                     .set_tooltip_text(Some(&format!("{account}\n{}", lib.root.display())));
-                let plans = lib.games.iter().filter(|g| g.layout.is_some()).count();
+                let plans = rows.iter().filter(|g| g.schemes > 0).count();
                 self.browser.plans.set_label(&format!("已有方案  {plans}"));
                 self.browser
                     .all
@@ -323,6 +497,11 @@ impl Ui {
                 st.library = Some(lib);
                 st.loaded = loaded;
                 st.scan_error = None;
+                st.missing_config = missing_config;
+                drop(st);
+                if let Some(reason) = warning {
+                    self.message(Kind::Bad, &format!("无法统计关联方案，{reason}"));
+                }
             }
             Err(e) => {
                 display(&self.account, "未读取到账号");
@@ -332,13 +511,24 @@ impl Ui {
                 st.scanned_account(None);
                 st.library = None;
                 st.loaded = None;
-                st.scan_error = Some(format!("{e}\n\n请检查 Steam 目录和账号后刷新。"));
+                st.missing_config = false;
+                st.scan_error = Some(match &st.directory {
+                    directory::Source::Environment(path) => format!("无法读取 SCS_STEAM_ROOT 指定的目录\n{}\n\n{e}\n请选择 Steam 目录，或在设置中恢复自动检测。",path.display()),
+                    _ => format!("{e}\n\n请检查 Steam 目录和登录账号。"),
+                });
                 drop(st);
                 self.message(Kind::Bad, &format!("扫描失败，{e}"));
             }
         }
+        if let Some(id) = target.filter(|_| restore) {
+            // A source-only search, or the "已有方案" filter, can hide a
+            // newly written shortcut. Show the exact destination after copy.
+            self.browser.search.set_text(&id.to_string());
+            self.browser.all.set_active(true);
+            self.filter();
+        }
         self.model().set_model(Some(&store));
-        if let Some(id) = old_id.filter(|_| restore) {
+        if let Some(id) = target.or(old_id).filter(|_| restore) {
             if let Some(index) = (0..self.selection.n_items()).find(|&i| {
                 self.selection
                     .item(i)
@@ -349,11 +539,24 @@ impl Ui {
             }
         }
         self.state.borrow_mut().scanning = false;
+        self.drawer
+            .restore_id(scheme.filter(|_| {
+                target.is_none() && restore && old_id == self.selected().map(|g| g.id)
+            }));
         self.show_results();
         self.selection_changed();
+        if target.is_some()
+            && (!restore || target != self.selected().map(|g| g.id))
+            && self.library().is_some()
+        {
+            self.message(
+                Kind::Note,
+                "写入后账号或目标已变化，请刷新并在 Steam 中确认。",
+            );
+        }
         let closing = self.state.borrow().closing;
         if closing {
-            self.window.close();
+            self.quit();
         }
     }
 
@@ -361,8 +564,9 @@ impl Ui {
         self.state.borrow().library.clone()
     }
 
+    #[cfg(windows)]
     fn held(&self) -> Option<u32> {
-        self.state.borrow().held.as_ref().map(|(id, _)| *id)
+        self.state.borrow().held.as_ref().map(|h| h.dispatch)
     }
 
     fn sync(&self) {
@@ -372,32 +576,44 @@ impl Ui {
         let active = ready && !st.scanning && st.library.is_some();
         self.refresh.set_sensitive(ready && !st.scanning);
         self.release.set_sensitive(ready);
+        self.release.set_visible(!st.slow_exit);
+        self.sync_directory(&st);
+        self.force_exit.set_visible(st.slow_exit);
+        self.sync_panels(&st, active && game.is_some());
+        let can_lookup =
+            active && game.as_ref().is_some_and(|g| g.config_key.is_some()) && st.lookup.is_none();
+        self.detail.lookup.set_sensitive(can_lookup);
+        self.drawer.lookup.set_sensitive(can_lookup);
         self.detail
             .lock
             .set_sensitive(active && game.as_ref().is_some_and(|g| g.layout.is_some()));
-        self.detail
-            .deploy
-            .set_sensitive(active && game.is_some_and(|g| !protected(g.id)));
+        self.detail.deploy.set_sensitive(
+            active
+                && game.is_some_and(|g| !g.shortcut && g.config_key.is_some() && !protected(g.id)),
+        );
         self.launcher.start.set_sensitive(active && st.has_launcher);
         self.launcher.choose.set_sensitive(ready);
         self.launcher.static_only.set_sensitive(ready);
-        let status = match st.job {
-            Some(Job::Lock) => "正在请求锁定…".into(),
-            Some(Job::Release) => "正在交还给 Steam…".into(),
-            _ => match &st.held {
-                Some((id, name)) => format!("已请求锁定  ·  {name}  ({id})"),
-                None => st.idle_status.unwrap_or("本次未锁定方案").into(),
-            },
+        let (status, tone) = st.control();
+        self.hero.set_css_classes(&["hero", tone]);
+        self.status.set_text(status);
+        let detail = match (&st.held, st.job) {
+            (Some(h), job) if job != Some(Job::Lock) => {
+                if h.game != h.dispatch {
+                    format!("代理锁定  ·  {}  ({} → {})", h.title, h.game, h.dispatch)
+                } else {
+                    format!("{}  ({})", h.title, h.game)
+                }
+            }
+            _ => REQUEST_HINT.into(),
         };
-        display(&self.status, &status);
-        if self.held().is_some() {
-            self.release.add_css_class("held");
-        } else {
-            self.release.remove_css_class("held");
-        }
+        display(&self.control_detail, &detail);
     }
 
     fn message(&self, kind: Kind, text: &str) {
+        if matches!(kind, Kind::Bad) && !self.window.is_visible() {
+            self.present();
+        }
         let style = match kind {
             Kind::Good => "success",
             Kind::Bad => "error",
@@ -420,7 +636,7 @@ impl Ui {
             if st.job.is_some()
                 || st.launch_busy
                 || (job != Job::Release && st.closing)
-                || (job == Job::Deploy && st.scanning)
+                || (job != Job::Release && st.scanning)
             {
                 return false;
             }
@@ -430,6 +646,7 @@ impl Ui {
             }
             st.job = Some(job);
         }
+        self.cancel_lookup();
         self.sync();
         true
     }
@@ -442,7 +659,7 @@ impl Ui {
         };
         self.sync();
         if closing {
-            self.window.close();
+            self.quit();
         }
     }
 
@@ -456,26 +673,51 @@ impl Ui {
     }
 
     fn send_lock(self: &Rc<Self>, g: Game) {
-        let Some(lib) = self.library() else { return };
-        if g.layout.is_none() || !self.begin(Job::Lock) {
+        if self.state.borrow().scanning {
             return;
         }
-        let id = g.id;
+        let Some(layout) = g.layout else { return };
+        self.dispatch_lock(
+            Held {
+                game: g.id,
+                dispatch: g.id,
+                title: format!("{}  ·  {}", g.name, layout.title),
+                scheme: None,
+            },
+            false,
+        );
+    }
+
+    fn dispatch_lock(self: &Rc<Self>, mut request: Held, prepare: bool) {
+        let Some(lib) = self.library() else { return };
+        if !self.begin(Job::Lock) {
+            return;
+        }
         let ownership = self.state.borrow().ownership;
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            match gio::spawn_blocking(move || scs::lock(&lib, id))
-                .await
-                .unwrap_or_else(|_| Err(TASK_DIED.into()))
+            let title = request.title.clone();
+            match control_request(move || {
+                if let Some(key) = request.scheme.as_deref().filter(|_| prepare) {
+                    request.dispatch = scs::prepare_scheme(&lib, request.game, key)?;
+                }
+                scs::lock(&lib, request.dispatch)?;
+                Ok::<_, String>(request)
+            })
+            .await
             {
-                Ok(()) if ui.state.borrow().ownership == ownership => {
-                    ui.state.borrow_mut().held = Some((id, g.name.clone()));
+                Ok(held) if ui.state.borrow().ownership == ownership => {
+                    {
+                        let mut st = ui.state.borrow_mut();
+                        st.held = Some(held);
+                        st.idle_status = None;
+                    }
                     ui.message(
                         Kind::Good,
-                        &format!("已发送「{}」的锁定请求，请在游戏中确认输入。", g.name),
+                        &format!("已发送「{title}」的锁定请求，请在游戏中确认输入。"),
                     );
                 }
-                Ok(()) => ui.message(Kind::Note, "账号或目录无法确认，已停止自动交还。"),
+                Ok(_) => ui.message(Kind::Note, "账号或目录无法确认，已停止自动交还。"),
                 Err(e) => ui.message(Kind::Bad, &format!("锁定失败，{e}")),
             }
             ui.finish();
@@ -483,50 +725,192 @@ impl Ui {
     }
 
     fn release(self: &Rc<Self>) {
+        self.dispatch_release(false);
+    }
+
+    fn dispatch_release(self: &Rc<Self>, automatic: bool) {
         if !self.begin(Job::Release) {
             return;
         }
+        let lib = self.library();
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            match gio::spawn_blocking(scs::release)
-                .await
-                .unwrap_or_else(|_| Err(TASK_DIED.into()))
+            match control_request(move || {
+                // The client may have switched accounts since the last refresh.
+                // Explicit hand-back remains available even without a library.
+                if automatic {
+                    if let Err(e) = lib
+                        .as_deref()
+                        .ok_or_else(|| "未读取到账号".to_owned())
+                        .and_then(scs::verify_account)
+                    {
+                        return Ok(Some(e));
+                    }
+                }
+                scs::release().map(|_| None)
+            })
+            .await
             {
-                Ok(()) => {
+                Ok(Some(e)) => {
                     let mut st = ui.state.borrow_mut();
                     st.held = None;
-                    st.idle_status = Some("已发送交还请求");
+                    st.idle_status = Some("账号或目录无法确认");
+                    drop(st);
+                    ui.message(Kind::Note, &format!("已跳过自动交还，{e}"));
+                }
+                Ok(None) => {
+                    let mut st = ui.state.borrow_mut();
+                    st.held = None;
+                    st.idle_status = None;
                     drop(st);
                     ui.message(Kind::Good, "已向 Steam 发送交还请求，请确认实际输入。");
                 }
                 Err(e) => {
-                    ui.state.borrow_mut().closing = false;
+                    let closing = {
+                        let mut st = ui.state.borrow_mut();
+                        if let Some(timer) = st.close_timer.take() {
+                            timer.remove();
+                        }
+                        st.slow_exit = false;
+                        std::mem::take(&mut st.closing)
+                    };
                     ui.message(Kind::Bad, &format!("交还失败，请重试。{e}"));
+                    if closing {
+                        ui.present();
+                        let owner = ui.clone();
+                        let ownership = ui.state.borrow().ownership;
+                        ui.confirm(
+                            "未能交还给 Steam",
+                            &format!(
+                                "{e}\n\n取消可返回窗口重试。强制退出可能使手柄继续使用旧方案。"
+                            ),
+                            "强制退出",
+                            move || {
+                                if owner.state.borrow().ownership == ownership {
+                                    owner.exit_now();
+                                } else {
+                                    owner.quit();
+                                }
+                            },
+                        );
+                    }
                 }
             }
             ui.finish();
         });
     }
 
-    fn close_request(self: &Rc<Self>) -> glib::Propagation {
-        let waiting = {
+    fn quit(self: &Rc<Self>) {
+        self.state.borrow_mut().closing = true;
+        if self.close_request() == glib::Propagation::Proceed {
+            self.window.destroy();
+        }
+    }
+
+    // A platform handler (e.g. xdg-open) may never return. Keep the window
+    // reachable during shutdown, without a background timer while idle.
+    fn watch_close(self: &Rc<Self>) {
+        let mut st = self.state.borrow_mut();
+        if st.close_timer.is_some() || st.slow_exit {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        st.close_timer = Some(glib::timeout_add_local_once(
+            std::time::Duration::from_secs(8),
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let mut st = ui.state.borrow_mut();
+                st.close_timer = None;
+                if !st.closing || st.exiting {
+                    return;
+                }
+                st.slow_exit = true;
+                drop(st);
+                ui.present();
+                ui.sync();
+                ui.message(Kind::Bad, "退出仍在等待操作完成。可继续等待或强制退出。");
+            },
+        ));
+    }
+
+    fn ask_force_exit(self: &Rc<Self>) {
+        let ui = self.clone();
+        self.confirm(
+            "强制退出程序",
+            "操作尚未结束。强制退出可能中断写入，或使手柄继续使用旧方案。取消可继续等待。",
+            "强制退出",
+            move || {
+                if ui.state.borrow().slow_exit {
+                    ui.exit_now();
+                }
+            },
+        );
+    }
+
+    fn exit_now(&self) {
+        if std::mem::replace(&mut self.state.borrow_mut().exiting, true) {
+            return;
+        }
+        port::shutdown();
+        if let Some(app) = self.window.application() {
+            app.quit();
+        }
+    }
+
+    fn present(&self) {
+        if !self.state.borrow().exiting {
+            self.window.unminimize();
+            self.window.present();
+        }
+    }
+
+    fn set_tray_available(&self, available: bool) {
+        let lost = {
             let mut st = self.state.borrow_mut();
-            let waiting = st.job.is_some() || st.launch_busy || (st.scanning && st.held.is_some());
-            if !waiting && st.held.is_none() {
+            let previous = std::mem::replace(&mut st.tray_available, available);
+            previous && !available && !st.closing && !st.exiting
+        };
+        self.update_tray_hint(available);
+        if !self.state.borrow().exiting {
+            self.sync();
+        }
+        if lost && !self.window.is_visible() {
+            self.present();
+            self.message(Kind::Note, "系统托盘已不可用，窗口已恢复。");
+        }
+    }
+
+    fn close_request(self: &Rc<Self>) -> glib::Propagation {
+        let hide = {
+            let st = self.state.borrow();
+            !st.closing && st.prefs.should_hide_on_close(st.tray_available)
+        };
+        #[cfg(windows)]
+        let hide = hide && port::can_hide();
+        if hide {
+            self.window.set_visible(false);
+            return glib::Propagation::Stop;
+        }
+        self.cancel_lookup();
+        let action = {
+            let mut st = self.state.borrow_mut();
+            st.closing = true;
+            st.closing_action()
+        };
+        match action {
+            Closing::Exit => {
+                self.exit_now();
                 return glib::Propagation::Proceed;
             }
-            st.closing = true;
-            waiting
-        };
-        if waiting {
-            self.message(
-                Kind::Note,
-                "正在等待操作完成，关闭前会交还本窗口锁定的方案。",
-            );
-            self.sync();
-        } else {
-            self.release();
+            Closing::Wait => {
+                self.message(Kind::Note, "正在等待本次操作完成后退出…");
+                self.sync();
+            }
+            Closing::Release => self.dispatch_release(true),
         }
+        self.watch_close();
         glib::Propagation::Stop
     }
 
@@ -534,7 +918,7 @@ impl Ui {
         let (Some(lib), Some(g)) = (self.library(), self.selected()) else {
             return;
         };
-        if protected(g.id) {
+        if protected(g.id) || g.shortcut || g.config_key.is_none() {
             return;
         }
         let text = format!("{}\nAppID {}   ·   Steam 账号 {}\n\n将「自用SC」转换为纯 XInput 方案，写入目标游戏的布局和配置索引。已有文件会先备份。\n\n目标目录\n{}",
@@ -572,12 +956,33 @@ impl Ui {
 
     fn show_logs(self: &Rc<Self>) {
         let st = self.state.borrow();
-        let device = if st.device_details.is_empty() {
+        let device = if st.devices.details.is_empty() {
             "正在读取设备…"
         } else {
-            &st.device_details
+            &st.devices.details
         };
-        let mut info = format!("手柄设备（只读）\n{device}\n\n");
+        let mut info = String::new();
+        #[cfg(target_os = "linux")]
+        let copy_tray = {
+            // Only copy the diagnostic shown here, never the Steam account,
+            // layout paths or operation history from the rest of this dialog.
+            let report = format!(
+                "Linux 托盘诊断  ·  scs-desktop {}\n{}",
+                env!("CARGO_PKG_VERSION"),
+                port::tray_diagnostic()
+            );
+            info.push_str(&report);
+            info.push_str("\n\n");
+            let copy = button("", "复制托盘诊断", "quiet");
+            copy.connect_clicked(move |button| {
+                button.clipboard().set_text(&report);
+                button.set_label("已复制托盘诊断");
+            });
+            Some(copy)
+        };
+        #[cfg(windows)]
+        let copy_tray = None;
+        info.push_str(&format!("手柄设备（只读）\n{device}\n\n"));
         if let Some(lib) = &st.library {
             info.push_str(&format!(
                 "Steam 账号  {}\n安装目录    {}\n配置目录    {}\n\nSteam 日志中最近加载的布局（刷新时读取）\n{}\n\n",
@@ -594,14 +999,20 @@ impl Ui {
             info.push('\n');
         }
         drop(st);
-        self.dialog("状态与日志", &info, None);
+        self.dialog("状态与日志", &info, None, copy_tray);
     }
 
     fn confirm(&self, title: &str, body: &str, action: &str, callback: impl FnOnce() + 'static) {
-        self.dialog(title, body, Some((action, Box::new(callback))));
+        self.dialog(title, body, Some((action, Box::new(callback))), None);
     }
 
-    fn dialog(&self, title: &str, text: &str, confirm: Option<Confirmation<'_>>) {
+    fn dialog(
+        &self,
+        title: &str,
+        text: &str,
+        confirm: Option<Confirmation<'_>>,
+        extra_action: Option<gtk::Button>,
+    ) {
         let dlg = gtk::Window::builder()
             .title(title)
             .transient_for(&self.window)
@@ -623,6 +1034,9 @@ impl Ui {
         body.append(&scroll);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         actions.set_halign(gtk::Align::End);
+        if let Some(extra_action) = extra_action {
+            actions.append(&extra_action);
+        }
         let cancel = button(
             "",
             if confirm.is_some() {
@@ -655,6 +1069,13 @@ impl Ui {
         }
         body.append(&actions);
         dlg.set_child(Some(&body));
+        Self::escape_closes(&dlg);
+        // Otherwise GTK initially focuses and selects the entire preview label.
+        gtk::prelude::GtkWindowExt::set_focus(&dlg, Some(&cancel));
+        dlg.present();
+    }
+
+    fn escape_closes(dlg: &gtk::Window) {
         let keys = gtk::EventControllerKey::new();
         let weak = dlg.downgrade();
         keys.connect_key_pressed(move |_, key, _, _| {
@@ -667,8 +1088,6 @@ impl Ui {
             glib::Propagation::Proceed
         });
         dlg.add_controller(keys);
-        dlg.present();
-        cancel.grab_focus();
     }
 }
 
@@ -684,10 +1103,13 @@ impl Ui {
     }
 
     fn set_launch_busy(self: &Rc<Self>, busy: bool) {
+        if busy {
+            self.cancel_lookup();
+        }
         self.state.borrow_mut().launch_busy = busy;
         self.sync();
         if !busy && self.state.borrow().closing {
-            self.window.close();
+            self.quit();
         }
     }
 
@@ -743,7 +1165,7 @@ impl Ui {
                 );
                 return;
             }
-            self.release();
+            self.dispatch_release(true);
         }
     }
 
@@ -754,22 +1176,14 @@ impl Ui {
         // Reassert is evidence that the launcher took the slot. A failed
         // reassert must never leave /0 armed against the launcher's lock.
         let can_send = self.guard_can_dispatch(ownership);
+        let previous = self.state.borrow().held.clone();
         self.guard_taken_over(ownership);
         if !can_send {
             return;
         }
-        // A tick can finish during F5. scs::lock revalidates the account and
-        // path before dispatch, including when given the pre-refresh snapshot.
-        let game = self.library().and_then(|lib| {
-            lib.games
-                .iter()
-                .find(|g| g.id == id && g.layout.is_some())
-                .cloned()
-        });
-        if let Some(game) = game {
-            self.send_lock(game);
-        } else {
-            self.message(Kind::Bad, "未找到当前方案，守护无法补发锁定请求。");
+        // Re-use the validated dispatch ID. A proxy isn't itself a library game.
+        if let Some(held) = previous {
+            self.dispatch_lock(held, false);
         }
     }
 }
@@ -803,11 +1217,16 @@ fn main() -> glib::ExitCode {
         app.set_accels_for_action("win.refresh", &["F5", "<Primary>r"]);
         app.set_accels_for_action("win.find", &["<Primary>f"]);
         app.set_accels_for_action("win.close", &["<Primary>q"]);
+        app.set_accels_for_action("win.settings", &["<Primary>comma"]);
+        app.set_accels_for_action("win.directory", &["<Primary>o"]);
+        app.set_accels_for_action("win.schemes", &["<Primary>l"]);
+        app.set_accels_for_action("win.find-layout", &["<Primary><Shift>l"]);
+        app.set_accels_for_action("win.back", &["Escape"]);
     });
     let main_ui: RefCell<Option<Rc<Ui>>> = RefCell::default();
     app.connect_activate(move |app| {
         if let Some(ui) = main_ui.borrow().as_ref() {
-            ui.window.present();
+            ui.present();
             return;
         }
         main_ui.replace(Some(Ui::new(app)));
@@ -820,8 +1239,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_state_preserves_the_last_owner_until_success() {
+        let mut state = State::default();
+        assert_eq!(state.control(), ("Steam 控制", "steam"));
+        state.job = Some(Job::Lock);
+        assert_eq!(state.control(), ("获取接管权限中", "pending"));
+        state.job = None; // failed lock
+        assert_eq!(state.control(), ("Steam 控制", "steam"));
+        state.held = Some(Held {
+            game: 570,
+            dispatch: 620,
+            title: "game".into(),
+            scheme: Some("workshop:61".into()),
+        });
+        assert_eq!(state.control(), ("软件接管", "owned"));
+        state.job = Some(Job::Copy);
+        assert_eq!(state.control(), ("软件接管", "owned"));
+        assert_eq!(state.closing_action(), Closing::Wait);
+        state.job = Some(Job::Release);
+        assert_eq!(state.control(), ("归还接管权限中", "pending"));
+        state.job = None; // failed hand-back
+        assert_eq!(state.control(), ("软件接管", "owned"));
+        state.held = None;
+        assert_eq!(state.control(), ("Steam 控制", "steam"));
+        state.idle_status = Some("外部接管");
+        assert_eq!(state.control(), ("外部接管", "pending"));
+    }
+
+    #[test]
+    fn even_an_immediate_failure_yields_the_ui_before_restoring_state() {
+        let context = glib::MainContext::new();
+        let started = std::time::Instant::now();
+        let result = context.block_on(control_request(|| Err::<(), _>("failed".into())));
+        assert_eq!(result, Err("failed".into()));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+    }
+
+    #[test]
+    fn closing_waits_for_writes_and_releases_a_held_proxy_only_once() {
+        let mut state = State::default();
+        assert_eq!(state.closing_action(), Closing::Exit);
+        state.job = Some(Job::Lock);
+        assert_eq!(state.closing_action(), Closing::Wait);
+        state.job = None;
+        state.held = Some(Held {
+            game: 570,
+            dispatch: 620,
+            title: "proxy".into(),
+            scheme: Some("cloud:scheme".into()),
+        });
+        assert_eq!(state.closing_action(), Closing::Release);
+        state.scanning = true;
+        assert_eq!(state.closing_action(), Closing::Wait);
+        state.scanning = false;
+        state.prefs.release_on_exit = false;
+        assert_eq!(state.closing_action(), Closing::Exit);
+        state.prefs.release_on_exit = true;
+        state.job = Some(Job::Release);
+        assert_eq!(state.closing_action(), Closing::Wait);
+        state.held = None;
+        state.job = None;
+        assert_eq!(state.closing_action(), Closing::Exit);
+    }
+
+    #[test]
     fn only_a_verified_same_account_preserves_the_lock() {
         let lib = Library {
+            follows_preferences: false,
             account: 42,
             root: "steam".into(),
             config: "steam/config/42".into(),
@@ -829,7 +1313,12 @@ mod tests {
         };
         let mut state = State {
             library: Some(Arc::new(lib.clone())),
-            held: Some((570, "game".into())),
+            held: Some(Held {
+                game: 570,
+                dispatch: 570,
+                title: "game".into(),
+                scheme: None,
+            }),
             ownership: 7,
             ..State::default()
         };
@@ -852,7 +1341,12 @@ mod tests {
             }),
         ] {
             let previous = state.ownership;
-            state.held = Some((570, "game".into()));
+            state.held = Some(Held {
+                game: 570,
+                dispatch: 570,
+                title: "game".into(),
+                scheme: None,
+            });
             assert!(!state.scanned_account(next.as_ref()));
             assert!(state.held.is_none());
             assert_ne!(state.ownership, previous);
