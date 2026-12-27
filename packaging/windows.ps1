@@ -11,6 +11,20 @@ Set-Location "$PSScriptRoot/.."
 $env:Path = "$gtk/bin;$env:Path"
 $env:PKG_CONFIG_PATH = "$gtk/lib/pkgconfig"
 $env:LIB = "$gtk/lib;$env:LIB"
+# Rust embeds dependency source locations in panic messages. Encode each
+# argument separately so checkout and Cargo paths may contain spaces.
+$separator = [char]31
+$flags = if ($env:CARGO_ENCODED_RUSTFLAGS) {
+    $env:CARGO_ENCODED_RUSTFLAGS
+} elseif ($env:RUSTFLAGS) {
+    ($env:RUSTFLAGS.Trim() -split ' +') -join $separator
+}
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$HOME\.cargo" }
+$env:CARGO_ENCODED_RUSTFLAGS = (@(
+    if ($flags) { $flags }
+    "--remap-path-prefix=$($PWD.Path)=/src"
+    "--remap-path-prefix=$((Resolve-Path -LiteralPath $cargoHome).Path)=/cargo"
+) -join $separator)
 cargo build --locked --release
 if ($LASTEXITCODE) { throw 'CLI build failed' }
 cargo build --locked --release --manifest-path desktop/Cargo.toml

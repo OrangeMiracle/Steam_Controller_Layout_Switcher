@@ -2,6 +2,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 umask 022
+# Keep checkout and dependency source paths out of embedded Rust diagnostics.
+sep=$(printf '\037')
+flags=${CARGO_ENCODED_RUSTFLAGS:-$(printf '%s' "${RUSTFLAGS:-}" | tr -s ' ' '\037')}
+export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$sep}--remap-path-prefix=$PWD=/src${sep}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 cargo build --locked --release
 cargo build --locked --release --manifest-path desktop/Cargo.toml
 
