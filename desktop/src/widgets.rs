@@ -209,6 +209,8 @@ pub(super) struct Browser {
     pub plans: gtk::ToggleButton,
     pub all: gtk::ToggleButton,
     pub search: gtk::SearchEntry,
+    pub last: gtk::Button,
+    pub last_title: gtk::Label,
     pub count: gtk::Label,
     pub stack: gtk::Stack,
     pub empty: gtk::Label,
@@ -243,6 +245,19 @@ impl Browser {
         search.add_css_class("game-search");
         search.set_tooltip_text(Some("搜索游戏、非 Steam 软件、方案或 AppID  (Ctrl+F)"));
         panel.append(&search);
+
+        let last_title = clipped("暂无记录", "caption");
+        last_title.set_ellipsize(EllipsizeMode::Middle);
+        let last_row = line(10);
+        last_row.append(&label("选择上次锁定方案", "strong"));
+        last_row.append(&last_title);
+        last_row.append(&label("›", "strong"));
+        let last = gtk::Button::builder()
+            .child(&last_row)
+            .sensitive(false)
+            .build();
+        last.set_css_classes(&["action", "picker"]);
+        panel.append(&last);
 
         let list = gtk::ListView::new(
             Some(selection.clone()),
@@ -283,6 +298,8 @@ impl Browser {
             plans,
             all,
             search,
+            last,
+            last_title,
             count,
             stack,
             empty,
@@ -541,8 +558,6 @@ pub(super) fn build(app: &gtk::Application, selection: &gtk::SingleSelection) ->
     heading.append(&control_detail);
     let device = wrapped("正在读取设备…", "subtle");
     device.set_hexpand(true);
-    device.set_lines(3);
-    device.set_ellipsize(EllipsizeMode::End);
     summary.append(&heading);
     summary.append(&device);
     let retest = button("", "重测手柄", "quiet");

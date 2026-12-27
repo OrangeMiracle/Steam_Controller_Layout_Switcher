@@ -69,7 +69,7 @@ def build() -> None:
         shutil.copyfile(built, temp_dll)
         temp_dll.replace(dll)
     print(f"{dll}\nSHA-256 {digest(dll)}")
-    print("If this hash changed, verify the build before updating PULSE_DLL_SHA256 in core/hajimi_pulse.py.")
+    print("If this hash changed, verify the build before updating the expected hashes in src/hajimi.rs and packaging/windows.ps1.")
 
 
 if __name__ == "__main__":

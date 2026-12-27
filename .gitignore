@@ -2,24 +2,12 @@
 /target/
 /desktop/target/
 /dist/
-/.pack-static-work/
-/.pack-pulse-work/
 /native/out/
 settings*.json
 .local-settings/
-/diagnostics/
-/assets/pad/
 
 **/__pycache__/
 *.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.tox/
-.nox/
-.coverage
-.coverage.*
-htmlcov/
 .venv/
 venv/
 env/

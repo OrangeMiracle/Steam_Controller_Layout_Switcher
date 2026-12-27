@@ -202,7 +202,7 @@ button.action.danger:hover { background-color: #774744; }
 .preferences { background-color: @low; border-radius: 24px; padding: 14px 18px; }
 .preference { background-color: @card; padding: 12px 18px; border-radius: 10px; }
 .preference:nth-child(2) { border-radius: 20px 20px 10px 10px; }
-.preference:nth-child(6) { border-radius: 10px 10px 20px 20px; }
+.preference:nth-last-child(2) { border-radius: 10px 10px 20px 20px; }
 .preference switch {
     border: 2px solid #849792;
     background: #263331;

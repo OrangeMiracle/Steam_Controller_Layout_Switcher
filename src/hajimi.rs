@@ -1,5 +1,7 @@
-//! Windows LAN launcher. No process-global environment changes or DLL loading.
+//! Windows LAN launcher. Only the independent status worker loads Steamworks.
 mod buttons;
+mod ingame;
+pub use ingame::{ingame_diagnostics, run_ingame_worker, start_ingame, stop_ingame};
 mod layout;
 mod source;
 
@@ -178,6 +180,7 @@ fn prepare(
         if map.pulse.is_some() {
             library = Some(verified()?);
         }
+        summary.push_str(&format!("布局来源：{}\n", path.display()));
         summary.push_str(&map.summary);
         Some((path, map))
     };
@@ -219,7 +222,7 @@ impl Launch {
                     .env("SCS_START_PRESS", pulse);
             }
         }
-        let _child = cmd.spawn().map_err(|e| format!("启动失败，{e}"))?;
+        cmd.spawn().map_err(|e| format!("启动失败，{e}"))?;
         drop(library);
         Ok(())
     }

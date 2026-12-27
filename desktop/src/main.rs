@@ -16,7 +16,10 @@ mod widgets;
 
 use gtk::{gdk, gio, glib, prelude::*};
 use panels::{Drawer, Settings};
-use scs::{preferences::Preferences, Game, Library};
+use scs::{
+    preferences::{LastLock, Preferences},
+    Game, Library,
+};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 use widgets::{button, column, display, wrapped, Browser, Detail, Launcher};
 
@@ -44,6 +47,7 @@ impl GameRow {
 
 struct Scan {
     lib: Arc<Library>,
+    last: Result<Option<LastLock>, String>,
     rows: Vec<GameRow>,
     loaded: Option<String>,
     warning: Option<String>,
@@ -80,6 +84,7 @@ fn scan() -> Result<Scan, String> {
         })
         .collect();
     Ok(Scan {
+        last: LastLock::load(&lib),
         lib,
         rows,
         loaded,
@@ -117,7 +122,11 @@ async fn control_request<T: Send + 'static>(
     let result = gio::spawn_blocking(request)
         .await
         .unwrap_or_else(|_| Err(TASK_DIED.into()));
-    // Fast URI handlers often finish before GTK paints even one frame.
+    // Commit successful locks and releases immediately so Steam presence
+    // follows the dispatch. Keep the pending state visible on fast failures.
+    if result.is_ok() {
+        return result;
+    }
     if let Some(rest) = Duration::from_millis(420).checked_sub(started.elapsed()) {
         glib::timeout_future(rest).await;
     }
@@ -154,6 +163,7 @@ struct State {
     job: Option<Job>,
     // Only a completed dispatch from this window can establish ownership.
     held: Option<Held>,
+    last: Option<LastLock>,
     idle_status: Option<&'static str>,
     // A refresh invalidates launch previews, but a guard must survive F5.
     epoch: u64,
@@ -170,6 +180,33 @@ struct State {
 }
 
 impl State {
+    // Commit ownership only after dispatch succeeds. A failed request keeps
+    // the previous lock and its presence, as does simply selecting a scheme.
+    fn set_held(&mut self, held: Option<Held>) {
+        self.held = held;
+        #[cfg(windows)]
+        if self.prefs.auto_set_ingame_status {
+            self.sync_ingame();
+        }
+    }
+
+    #[cfg(windows)]
+    fn ingame_target(&self) -> Option<(&Library, u32)> {
+        if !self.prefs.auto_set_ingame_status || self.closing || self.exiting {
+            return None;
+        }
+        // dispatch may be an XInput proxy. Only game identifies the source.
+        Some((self.library.as_deref()?, self.held.as_ref()?.game))
+    }
+
+    #[cfg(windows)]
+    fn sync_ingame(&self) {
+        match self.ingame_target() {
+            Some((lib, game)) => scs::hajimi::start_ingame(lib, game),
+            None => scs::hajimi::stop_ingame(),
+        }
+    }
+
     fn control(&self) -> (&'static str, &'static str) {
         match self.job {
             Some(Job::Lock) => ("获取接管权限中", "pending"),
@@ -207,7 +244,8 @@ impl State {
         // /0 acts on the active Steam client. Never carry a previous account's
         // automatic release across a change or an unverified scan.
         self.ownership += 1;
-        if self.held.take().is_some() || self.idle_status.is_some() {
+        if self.held.is_some() || self.idle_status.is_some() {
+            self.set_held(None);
             self.idle_status = Some("控制权待确认");
         }
         self.events.clear();
@@ -219,7 +257,7 @@ impl State {
         if ownership != self.ownership || self.held.is_none() {
             return false;
         }
-        self.held = None;
+        self.set_held(None);
         self.idle_status = Some("控制权已由其他程序接管");
         self.ownership += 1;
         self.epoch += 1;
@@ -284,6 +322,7 @@ impl Ui {
             (&self.release, Self::release),
             (&self.force_exit, Self::ask_force_exit),
             (&self.detail.lock, Self::lock),
+            (&self.browser.last, Self::select_last),
             (&self.detail.lookup, Self::find_layout),
             (&self.drawer.lookup, Self::find_layout),
             (&self.detail.deploy, Self::ask_deploy),
@@ -472,6 +511,7 @@ impl Ui {
         match result {
             Ok(Scan {
                 lib,
+                last,
                 rows,
                 loaded,
                 warning,
@@ -499,6 +539,7 @@ impl Ui {
                 st.scan_error = None;
                 st.missing_config = missing_config;
                 drop(st);
+                self.set_last(last);
                 if let Some(reason) = warning {
                     self.message(Kind::Bad, &format!("无法统计关联方案，{reason}"));
                 }
@@ -517,6 +558,7 @@ impl Ui {
                     _ => format!("{e}\n\n请检查 Steam 目录和登录账号。"),
                 });
                 drop(st);
+                self.set_last(Ok(None));
                 self.message(Kind::Bad, &format!("扫描失败，{e}"));
             }
         }
@@ -529,14 +571,10 @@ impl Ui {
         }
         self.model().set_model(Some(&store));
         if let Some(id) = target.or(old_id).filter(|_| restore) {
-            if let Some(index) = (0..self.selection.n_items()).find(|&i| {
-                self.selection
-                    .item(i)
-                    .and_downcast::<glib::BoxedAnyObject>()
-                    .is_some_and(|obj| obj.borrow::<GameRow>().game().id == id)
-            }) {
-                self.selection.set_selected(index);
-            }
+            self.select_game(id);
+        }
+        if !restore {
+            self.drawer.last.take();
         }
         self.state.borrow_mut().scanning = false;
         self.drawer
@@ -564,6 +602,58 @@ impl Ui {
         self.state.borrow().library.clone()
     }
 
+    fn select_game(&self, id: u32) -> bool {
+        let Some(index) = (0..self.selection.n_items()).find(|&i| {
+            self.selection
+                .item(i)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .is_some_and(|obj| obj.borrow::<GameRow>().game().id == id)
+        }) else {
+            return false;
+        };
+        self.selection.set_selected(index);
+        true
+    }
+
+    fn set_last(&self, result: Result<Option<LastLock>, String>) {
+        let (title, hint) = match &result {
+            Ok(Some(record)) => (record.title.as_str(), "选中上次锁定的方案，不会自动锁定"),
+            Ok(None) => ("暂无记录", "成功发送锁定请求后可在这里快速选择"),
+            Err(reason) => {
+                self.message(Kind::Note, reason);
+                (reason.as_str(), "请刷新或重新选择方案")
+            }
+        };
+        self.browser.last_title.set_text(title);
+        self.browser
+            .last
+            .set_tooltip_text(Some(&format!("{title}\n{hint}")));
+        self.browser
+            .last
+            .update_property(&[gtk::accessible::Property::Label(&format!(
+                "选择上次锁定方案  {title}"
+            ))]);
+        self.state.borrow_mut().last = result.ok().flatten();
+    }
+
+    fn select_last(self: &Rc<Self>) {
+        let Some(record) = self.state.borrow().last.clone() else {
+            return;
+        };
+        // Avoid starting a drawer read for an intermediate selection as the
+        // search and filter change. An AppID substring alone is ambiguous.
+        self.drawer.stack.set_visible_child_name("detail");
+        self.browser.search.set_text(&record.game.to_string());
+        self.browser.all.set_active(true);
+        self.filter();
+        if !self.select_game(record.game) {
+            self.message(Kind::Note, "上次锁定的游戏不在当前游戏库中，请刷新。");
+            return;
+        }
+        self.drawer.last.replace(Some(record));
+        self.open_schemes();
+    }
+
     #[cfg(windows)]
     fn held(&self) -> Option<u32> {
         self.state.borrow().held.as_ref().map(|h| h.dispatch)
@@ -574,6 +664,7 @@ impl Ui {
         let st = self.state.borrow();
         let ready = st.job.is_none() && !st.launch_busy && !st.closing;
         let active = ready && !st.scanning && st.library.is_some();
+        self.browser.last.set_sensitive(active && st.last.is_some());
         self.refresh.set_sensitive(ready && !st.scanning);
         self.release.set_sensitive(ready);
         self.release.set_visible(!st.slow_exit);
@@ -591,9 +682,13 @@ impl Ui {
             active
                 && game.is_some_and(|g| !g.shortcut && g.config_key.is_some() && !protected(g.id)),
         );
-        self.launcher.start.set_sensitive(active && st.has_launcher);
-        self.launcher.choose.set_sensitive(ready);
-        self.launcher.static_only.set_sensitive(ready);
+        self.launcher
+            .start
+            .set_sensitive(cfg!(windows) && active && st.has_launcher);
+        self.launcher.choose.set_sensitive(cfg!(windows) && ready);
+        self.launcher
+            .static_only
+            .set_sensitive(cfg!(windows) && ready);
         let (status, tone) = st.control();
         self.hero.set_css_classes(&["hero", tone]);
         self.status.set_text(status);
@@ -684,38 +779,66 @@ impl Ui {
                 title: format!("{}  ·  {}", g.name, layout.title),
                 scheme: None,
             },
-            false,
+            true,
         );
     }
 
-    fn dispatch_lock(self: &Rc<Self>, mut request: Held, prepare: bool) {
+    fn dispatch_lock(self: &Rc<Self>, mut request: Held, manual: bool) {
         let Some(lib) = self.library() else { return };
         if !self.begin(Job::Lock) {
             return;
         }
+        let expected = self
+            .drawer
+            .last
+            .borrow()
+            .clone()
+            .filter(|r| self.drawer.is_open() && r.game == request.game);
         let ownership = self.state.borrow().ownership;
         let ui = self.clone();
         glib::spawn_future_local(async move {
             let title = request.title.clone();
             match control_request(move || {
-                if let Some(key) = request.scheme.as_deref().filter(|_| prepare) {
+                // Guard reassertions use a previously verified slot. Only a
+                // manual request should prepare a proxy or replace history.
+                let record = if manual {
+                    let record = LastLock::capture(&lib, request.game, request.scheme.as_deref())?;
+                    if expected.is_some_and(|last| !last.matches(&record)) {
+                        return Err("上次锁定方案已变更，请刷新后重新选择。".into());
+                    }
+                    Some(record)
+                } else {
+                    None
+                };
+                if let Some(key) = request.scheme.as_deref().filter(|_| manual) {
                     request.dispatch = scs::prepare_scheme(&lib, request.game, key)?;
                 }
                 scs::lock(&lib, request.dispatch)?;
-                Ok::<_, String>(request)
+                let warning = record.as_ref().and_then(|r| r.save().err());
+                Ok::<_, String>((request, record, warning))
             })
             .await
             {
-                Ok(held) if ui.state.borrow().ownership == ownership => {
+                Ok((held, record, warning)) if ui.state.borrow().ownership == ownership => {
                     {
                         let mut st = ui.state.borrow_mut();
-                        st.held = Some(held);
+                        st.set_held(Some(held));
                         st.idle_status = None;
                     }
-                    ui.message(
-                        Kind::Good,
-                        &format!("已发送「{title}」的锁定请求，请在游戏中确认输入。"),
-                    );
+                    if record.is_some() {
+                        ui.set_last(Ok(record));
+                    }
+                    if let Some(reason) = warning {
+                        ui.message(
+                            Kind::Note,
+                            &format!("锁定请求已发送。上次方案仅本次可用，{reason}"),
+                        );
+                    } else {
+                        ui.message(
+                            Kind::Good,
+                            &format!("已发送「{title}」的锁定请求，请在游戏中确认输入。"),
+                        );
+                    }
                 }
                 Ok(_) => ui.message(Kind::Note, "账号或目录无法确认，已停止自动交还。"),
                 Err(e) => ui.message(Kind::Bad, &format!("锁定失败，{e}")),
@@ -753,14 +876,14 @@ impl Ui {
             {
                 Ok(Some(e)) => {
                     let mut st = ui.state.borrow_mut();
-                    st.held = None;
+                    st.set_held(None);
                     st.idle_status = Some("账号或目录无法确认");
                     drop(st);
                     ui.message(Kind::Note, &format!("已跳过自动交还，{e}"));
                 }
                 Ok(None) => {
                     let mut st = ui.state.borrow_mut();
-                    st.held = None;
+                    st.set_held(None);
                     st.idle_status = None;
                     drop(st);
                     ui.message(Kind::Good, "已向 Steam 发送交还请求，请确认实际输入。");
@@ -961,28 +1084,39 @@ impl Ui {
         } else {
             &st.devices.details
         };
-        let mut info = String::new();
+        // Copy only the visible platform diagnostic, never the Steam account,
+        // layout paths or operation history from the rest of this dialog.
         #[cfg(target_os = "linux")]
-        let copy_tray = {
-            // Only copy the diagnostic shown here, never the Steam account,
-            // layout paths or operation history from the rest of this dialog.
-            let report = format!(
+        let (report, caption, copied) = (
+            format!(
                 "Linux 托盘诊断  ·  scs-desktop {}\n{}",
                 env!("CARGO_PKG_VERSION"),
                 port::tray_diagnostic()
-            );
-            info.push_str(&report);
-            info.push_str("\n\n");
-            let copy = button("", "复制托盘诊断", "quiet");
-            copy.connect_clicked(move |button| {
-                button.clipboard().set_text(&report);
-                button.set_label("已复制托盘诊断");
-            });
-            Some(copy)
-        };
+            ),
+            "复制托盘诊断",
+            "已复制托盘诊断",
+        );
         #[cfg(windows)]
-        let copy_tray = None;
-        info.push_str(&format!("手柄设备（只读）\n{device}\n\n"));
+        let (report, caption, copied) = (
+            port::ingame_report(
+                st.prefs.auto_set_ingame_status,
+                &scs::hajimi::ingame_diagnostics(),
+            ),
+            "复制联动诊断",
+            "已复制联动诊断",
+        );
+        let mut info = format!("{report}\n");
+        #[cfg(windows)]
+        if st.prefs.auto_set_ingame_status {
+            info.push_str("联动跟随锁定，关闭游戏不会停止联动。重新打开本窗口可刷新进度，实际显示请在 Steam 好友列表中确认。\n");
+        }
+        let copy = button("", caption, "quiet");
+        copy.connect_clicked(move |button| {
+            button.clipboard().set_text(&report);
+            button.set_label(copied);
+            button.update_property(&[gtk::accessible::Property::Label(copied)]);
+        });
+        info.push_str(&format!("\n手柄设备（只读）\n{device}\n\n"));
         if let Some(lib) = &st.library {
             info.push_str(&format!(
                 "Steam 账号  {}\n安装目录    {}\n配置目录    {}\n\nSteam 日志中最近加载的布局（刷新时读取）\n{}\n\n",
@@ -999,7 +1133,7 @@ impl Ui {
             info.push('\n');
         }
         drop(st);
-        self.dialog("状态与日志", &info, None, copy_tray);
+        self.dialog("状态与日志", &info, None, Some(copy));
     }
 
     fn confirm(&self, title: &str, body: &str, action: &str, callback: impl FnOnce() + 'static) {
@@ -1189,6 +1323,10 @@ impl Ui {
 }
 
 fn main() -> glib::ExitCode {
+    #[cfg(windows)]
+    if scs::hajimi::run_ingame_worker() {
+        return glib::ExitCode::SUCCESS;
+    }
     // Set the process default before GTK (or any of our worker threads) starts.
     // An explicit renderer, including an empty setting, belongs to the user.
     if std::env::var_os("GSK_RENDERER").is_none() {
@@ -1237,6 +1375,39 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn presence_follows_the_locked_game_even_when_a_proxy_was_dispatched() {
+        let mut state = State {
+            library: Some(Arc::new(Library {
+                follows_preferences: false,
+                account: 42,
+                root: "steam".into(),
+                config: "steam/config/42".into(),
+                games: vec![],
+            })),
+            ..State::default()
+        };
+        state.prefs.auto_set_ingame_status = true;
+        assert!(state.ingame_target().is_none());
+        state.prefs.auto_set_ingame_status = false;
+        state.set_held(Some(Held {
+            game: 570,
+            dispatch: 620,
+            title: "proxy".into(),
+            scheme: Some("cloud:scheme".into()),
+        }));
+        assert!(state.ingame_target().is_none());
+        state.prefs.auto_set_ingame_status = true;
+        let (library, game) = state.ingame_target().unwrap();
+        assert_eq!((library.account, game), (42, 570));
+        state.closing = true;
+        assert!(state.ingame_target().is_none());
+        state.closing = false;
+        state.library = None;
+        assert!(state.ingame_target().is_none());
+    }
 
     #[test]
     fn request_state_preserves_the_last_owner_until_success() {

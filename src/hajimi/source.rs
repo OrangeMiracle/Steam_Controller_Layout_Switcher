@@ -1,4 +1,4 @@
-use super::{field, group};
+use super::group;
 use crate::convert::{parse, Node, Value};
 use std::{
     collections::BTreeSet,
@@ -30,8 +30,17 @@ fn read(path: &Path) -> Result<Node, String> {
 fn reference(root: &Path, entry: &Node, slot: &str) -> Result<PathBuf, String> {
     let folder = root.join(APP);
     let bad = "无法确定当前方案，请在 Steam 中重新应用布局。";
-    let workshop = field(entry, "workshop");
-    let template = field(entry, "template").replace('\\', "/");
+    let selection = |key: &str| {
+        let mut values = entry.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
+        match (values.next(), values.next()) {
+            (None, None) => Ok(""),
+            (Some((_, Value::Text(value))), None) => Ok(value.as_str()),
+            _ => Err("布局索引包含重复或无效的选择。"),
+        }
+    };
+    let workshop = selection("workshop")?;
+    let template = selection("template")?.replace('\\', "/");
+    let autosave = selection("autosave")?;
     if !matches!(workshop, "" | "0") {
         if !workshop.bytes().all(|b| b.is_ascii_digit()) {
             return Err(bad.into());
@@ -70,8 +79,8 @@ fn reference(root: &Path, entry: &Node, slot: &str) -> Result<PathBuf, String> {
                 format!("{name}.vdf")
             }));
         }
-    } else if SLOTS.contains(&slot) && field(entry, "autosave") == "1" {
-        return Ok(folder.join(format!("{slot}.vdf")));
+    } else if autosave == "1" {
+        return Ok(folder.join(crate::scan::autosave_name(slot).ok_or(bad)?));
     }
     Err(bad.into())
 }
@@ -80,25 +89,28 @@ pub(super) fn current(root: &Path) -> Result<(PathBuf, Node), String> {
     let mut indexes = Vec::new();
     for e in fs::read_dir(root).map_err(|e| e.to_string())? {
         let p = e.map_err(|e| e.to_string())?.path();
-        let name = p
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        let Some(slot) = name
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let Some(slot) = lower
             .strip_prefix("configset_")
             .and_then(|s| s.strip_suffix(".vdf"))
         else {
             continue;
         };
         if slot.starts_with("fx") || SLOTS.contains(&slot) {
-            indexes.push((slot.to_owned(), p))
+            indexes.push((
+                slot.starts_with("fx"),
+                name["configset_".len()..name.len() - 4].to_owned(),
+                p,
+            ))
         }
     }
     for device in [true, false] {
         let mut choices = BTreeSet::new();
-        for (slot, p) in &indexes {
-            if slot.starts_with("fx") != device {
+        for (is_fx, slot, p) in &indexes {
+            if *is_fx != device {
                 continue;
             }
             let index = read(p)?;

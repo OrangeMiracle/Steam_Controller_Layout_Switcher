@@ -15,6 +15,50 @@ fn convert(s: &str, static_only: bool) -> Result<layout::Mapping, String> {
 }
 
 #[test]
+fn fx_autosave_beats_generic_slot_without_guessing() {
+    let root = env::temp_dir().join(format!(
+        "scs-hajimi-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let folder = root.join("2622380");
+    fs::create_dir(&folder).unwrap();
+    let index = "controller_config {2622380 {autosave 1}}";
+    let fx = root.join("configset_FXabc.vdf");
+    fs::write(&fx, index).unwrap();
+    fs::write(root.join("configset_controller_neptune.vdf"), index).unwrap();
+    fs::write(folder.join("controller_neptune.vdf"), SAMPLE).unwrap();
+    assert!(source::current(&root).is_err());
+    let device = folder.join("FXabc.vdf");
+    fs::write(&device, SAMPLE).unwrap();
+    let (path, tree) = source::current(&root).unwrap();
+    assert_eq!(path, device);
+    assert!(layout::convert(&tree, false).unwrap().pulse.is_some());
+    for bad in [
+        "template {}",
+        "autosave 0",
+        "workshop invalid",
+        "template ../bad",
+    ] {
+        fs::write(
+            &fx,
+            index.replace("autosave 1", &format!("autosave 1 {bad}")),
+        )
+        .unwrap();
+        assert!(source::current(&root).is_err());
+    }
+    fs::write(&fx, index).unwrap();
+    fs::write(root.join("configset_FXdef.vdf"), index).unwrap();
+    fs::write(folder.join("FXdef.vdf"), SAMPLE).unwrap();
+    assert!(source::current(&root).unwrap_err().contains("冲突"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn pulse_and_static() {
     let pulse = convert(SAMPLE, false).unwrap();
     assert_eq!(pulse.config.lines().count(), 5);

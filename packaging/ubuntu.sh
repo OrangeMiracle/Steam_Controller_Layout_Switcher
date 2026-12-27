@@ -16,7 +16,7 @@ install -Dm755 desktop/target/release/scs-desktop "$stage/usr/bin/scs-desktop"
 install -Dm644 packaging/scs.desktop "$stage/usr/share/applications/org.steamcontrollerswitcher.Desktop.desktop"
 install -Dm644 LICENSE "$stage/usr/share/doc/scs/copyright"
 arch=$(dpkg --print-architecture)
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr -d '\r')
 # Local builds use a reserved, non-deliverable address unless the packager supplies one.
 maintainer="Steam Controller Switcher contributors <${DEBEMAIL:-scs@localhost.invalid}>"
 cat > "$work/debian/control" <<EOF

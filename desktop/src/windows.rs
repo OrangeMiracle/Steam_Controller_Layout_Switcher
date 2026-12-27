@@ -38,6 +38,7 @@ thread_local! {
 }
 
 pub(super) fn shutdown() {
+    scs::hajimi::stop_ingame();
     tray::shutdown();
     if let Some(listener) = ACTIVATION.with(|slot| slot.take()) {
         listener.stopping.store(true, Ordering::Release);
@@ -192,6 +193,19 @@ pub(super) fn install(ui: &Rc<Ui>) {
     });
 }
 
+pub(super) fn ingame_report(enabled: bool, diagnostics: &str) -> String {
+    let status = match (enabled, diagnostics) {
+        (false, _) => "可在设置中开启。已有锁定时开启会立即尝试联动。",
+        (true, "") => "等待锁定方案。仅选择方案不会触发联动。",
+        (true, _) => diagnostics,
+    };
+    format!(
+        "Steam「游戏中」联动  ·  scs-desktop {}\n开关：{}\n{status}",
+        env!("CARGO_PKG_VERSION"),
+        if enabled { "已开启" } else { "已关闭" },
+    )
+}
+
 fn preview(ui: Rc<Ui>, exe: PathBuf) {
     let Some(lib) = ui.library() else { return };
     let root = lib.root.clone();
@@ -209,10 +223,16 @@ fn preview(ui: Rc<Ui>, exe: PathBuf) {
             return;
         }
         match result {
-            Err(e) => ui.message(Kind::Bad, &format!("无法预览，{e}")),
+            Err(e) => {
+                ui.message(Kind::Bad, &format!("无法预览，{e}"));
+                ui.dialog("无法预览基米包映射", &e, None, None);
+            }
             Ok(launch) => {
-                let summary = launch.summary.clone();
                 let owner = ui.clone();
+                let summary = format!(
+                    "Steam「游戏中」联动跟随方案锁定。单独启动基米包不会触发联动。\n\n{}",
+                    launch.summary
+                );
                 ui.confirm("确认启动基米包", &summary, "启动", move || {
                     if owner.epoch() != epoch || owner.state.borrow().closing {
                         owner.message(Kind::Note, "窗口状态已变化，请重新预览。");
@@ -290,5 +310,24 @@ async fn monitor(owner: Weak<Ui>, ownership: u64, mut guard: Guard) {
             Action::TakenOver => return ui.guard_taken_over(ownership),
             Action::Stop => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ingame_report;
+
+    #[test]
+    fn ingame_report_distinguishes_switch_and_session_state() {
+        let history = "AppID 570：Steam API 初始化失败。";
+        let disabled = ingame_report(false, history);
+        assert!(disabled.contains("开关：已关闭"));
+        assert!(!disabled.contains(history));
+        let idle = ingame_report(true, "");
+        assert!(idle.contains("开关：已开启"));
+        assert!(idle.contains("等待锁定方案"));
+        let active = ingame_report(true, history);
+        assert!(active.contains(env!("CARGO_PKG_VERSION")));
+        assert!(active.ends_with(history));
     }
 }

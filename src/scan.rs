@@ -97,7 +97,7 @@ fn registered_client() -> Option<(PathBuf, u32)> {
 }
 
 #[cfg(any(windows, test))]
-fn active_for(root: &Path) -> Option<u32> {
+pub(crate) fn active_for(root: &Path) -> Option<u32> {
     let (registered, active) = registered_client()?;
     if active == 0 || !registered.is_absolute() {
         return None;
@@ -500,6 +500,24 @@ fn entries(path: &Path) -> impl Iterator<Item = PathBuf> {
 const NEPTUNE: &str = "controller_neptune";
 const TRITON: &str = "controller_triton";
 
+// An FX autosave belongs to the device named by the index, even if the
+// layout's controller_type is Triton. Keep serial casing on Linux.
+pub(crate) fn autosave_name(slot: &str) -> Option<String> {
+    let lower = slot.to_ascii_lowercase();
+    if matches!(lower.as_str(), NEPTUNE | TRITON) {
+        Some(format!("{lower}.vdf"))
+    } else if lower.starts_with("fx")
+        && slot.len() > 2
+        && slot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(format!("{slot}.vdf"))
+    } else {
+        None
+    }
+}
+
 fn autosave(folder: &Path) -> Option<PathBuf> {
     [NEPTUNE, TRITON]
         .into_iter()
@@ -516,18 +534,19 @@ fn selections(
 ) -> BTreeMap<u32, Option<PathBuf>> {
     let mut files = entries(&lib.config)
         .filter_map(|path| {
-            let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-            let slot = stem.strip_prefix("configset_")?;
-            let priority = match slot {
+            let stem = path.file_stem()?.to_str()?;
+            let lower = stem.to_ascii_lowercase();
+            let priority = match lower.strip_prefix("configset_")? {
                 NEPTUNE => 1,
                 TRITON => 2,
                 x if x.starts_with("fx") => 0,
                 _ if !shortcuts.names.is_empty() => 3,
                 _ => return None,
             };
+            let slot = stem["configset_".len()..].to_string();
             (path.extension()?.eq_ignore_ascii_case("vdf")
                 && crate::deploy::inspect(&path, false).unwrap_or(false))
-            .then(|| (priority, slot.to_string(), path))
+            .then_some((priority, slot, path))
         })
         .collect::<Vec<_>>();
     files.sort();
@@ -546,7 +565,9 @@ fn selections(
                 shortcuts.blocked.insert(aid);
                 continue;
             }
-            if priority == 3 || only.is_some_and(|game| game != aid) || selected.contains_key(&aid)
+            if priority == 3
+                || only.is_some_and(|game| game != aid)
+                || (priority != 0 && selected.contains_key(&aid))
             {
                 continue;
             }
@@ -557,12 +578,17 @@ fn selections(
                 workshop(apps, pub_id)
             } else if !reference.is_empty() {
                 template(lib, &folder, reference)
-            } else if field(entry, "autosave") == "1" && matches!(slot.as_str(), NEPTUNE | TRITON) {
-                Some(lib.config.join(folder).join(format!("{slot}.vdf")))
+            } else if field(entry, "autosave") == "1" {
+                autosave_name(&slot).map(|name| lib.config.join(folder).join(name))
             } else {
                 continue;
             };
-            selected.insert(aid, path);
+            // Equal-priority FX devices must agree. Never resolve a conflict
+            // by filesystem order or fall back to a generic autosave.
+            let current = selected.entry(aid).or_insert_with(|| path.clone());
+            if *current != path {
+                *current = None;
+            }
         }
     }
     selected
@@ -742,6 +768,33 @@ mod tests {
     const CFG: &str = "steamapps/common/Steam Controller Configs/42/config";
     const ORIGINAL: &str = "controller_mappings { title original }";
     const PARSEC: u32 = 2304404200;
+
+    #[test]
+    fn fx_autosave_requires_the_exact_device_file_and_agreement() {
+        let s = Steam::new("fx-autosave");
+        let index = "controller_config {2622380 {autosave 1}}";
+        for slot in ["controller_neptune", "FXabc123"] {
+            s.write(&format!("{CFG}/configset_{slot}.vdf"), index);
+        }
+        s.write(&format!("{CFG}/2622380/controller_neptune.vdf"), ORIGINAL);
+        let current = || {
+            scan(Some(&s.0), None)
+                .unwrap()
+                .games
+                .into_iter()
+                .find(|g| g.id == 2622380)
+                .unwrap()
+                .layout
+                .map(|l| l.path)
+        };
+        assert_eq!(current(), None);
+        let device = format!("{CFG}/2622380/FXabc123.vdf");
+        s.write(&device, ORIGINAL);
+        assert!(current().unwrap().ends_with(device));
+        s.write(&format!("{CFG}/configset_FXdef.vdf"), index);
+        s.write(&format!("{CFG}/2622380/FXdef.vdf"), ORIGINAL);
+        assert_eq!(current(), None);
+    }
 
     fn shortcut_data(rows: &[(u32, &str)]) -> Vec<u8> {
         let mut bytes = b"\0shortcuts\0".to_vec();
@@ -1039,6 +1092,73 @@ mod tests {
             "controller_config {413080 {autosave 1} 12 {template custom}}",
         );
         s
+    }
+
+    #[test]
+    fn last_lock_follows_the_same_file_when_steam_changes_current_layout() {
+        use crate::preferences::LastLock;
+        let s = scheme_fixture("last-role");
+        let game = 2622380;
+        let lib = scan(Some(&s.0), None).unwrap();
+        let old = LastLock::capture(&lib, game, None).unwrap();
+        s.write(&format!("{CFG}/2622380/controller_other.vdf"), ORIGINAL);
+        s.write(
+            &format!("{CFG}/configset_controller_neptune.vdf"),
+            "controller_config {2622380 {template cloud_2622380/controller_other}}",
+        );
+        let fresh = scan(Some(&s.0), None).unwrap();
+        let mut items = crate::schemes(&fresh, game).unwrap();
+        let restored = old.match_scheme(&items).unwrap();
+        assert!(!restored.current);
+        assert_eq!(restored.id, "personal:2622380:controller_neptune.vdf");
+        let mut updated = LastLock::capture(&fresh, game, Some(&restored.id)).unwrap();
+        updated.title = "Localized name".into();
+        assert!(old.matches(&updated));
+        assert!(!old.matches(&LastLock::capture(&fresh, game, None).unwrap()));
+        items.push(restored.clone());
+        assert!(old.match_scheme(&items).is_err());
+    }
+
+    #[test]
+    fn last_lock_recovers_source_after_proxy_and_rejects_replacements() {
+        use crate::preferences::LastLock;
+        let s = scheme_fixture("last-lock");
+        let file = s.0.join("scs/last-lock.json");
+        let lib = scan(Some(&s.0), None).unwrap();
+        let game = 2622380;
+        let sid = "cloud:01_controller_config.vdf";
+        assert_eq!(LastLock::read_from(&lib, &file).unwrap(), None);
+        let current = LastLock::capture(&lib, game, None).unwrap();
+        current.write_to(&file).unwrap();
+        let cloud = LastLock::capture(&lib, game, Some(sid)).unwrap();
+        assert_eq!(
+            LastLock::read_from(&lib, &file).unwrap(),
+            Some(current.clone())
+        );
+        assert_ne!(crate::prepare_scheme(&lib, game, sid).unwrap(), game);
+        cloud.write_to(&file).unwrap();
+        let mut fresh = scan(Some(&s.0), None).unwrap();
+        let record = LastLock::read_from(&fresh, &file).unwrap().unwrap();
+        assert_eq!(record, cloud);
+        let items = crate::schemes(&fresh, game).unwrap();
+        assert_eq!(record.match_scheme(&items).unwrap().id, sid);
+        assert!(current.match_scheme(&items).unwrap().current);
+        assert!(record.match_scheme(&items[..1]).is_err());
+        let remote = "userdata/42/241100/remote/01_controller_config.vdf";
+        s.write(remote, &format!("{CLOUD}\n"));
+        assert!(record.match_scheme(&items).is_err());
+        fs::remove_file(s.0.join(remote)).unwrap();
+        assert!(record.match_scheme(&items).is_err());
+        fresh.account = 43;
+        assert_eq!(LastLock::read_from(&fresh, &file).unwrap(), None);
+        fresh.account = 42;
+        fresh.root.push("other");
+        assert_eq!(LastLock::read_from(&fresh, &file).unwrap(), None);
+        fresh.root.pop();
+        fresh.games.retain(|g| g.id != game);
+        assert!(LastLock::read_from(&fresh, &file).is_err());
+        fs::write(&file, "{").unwrap();
+        assert!(LastLock::read_from(&lib, &file).is_err());
     }
 
     #[test]

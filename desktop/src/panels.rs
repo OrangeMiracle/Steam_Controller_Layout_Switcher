@@ -2,7 +2,7 @@
 //! popups on Wayland. No polling or frame callbacks when idle.
 use super::{
     widgets::{badge, button, clipped, column, display, label, line, wrapped},
-    GameRow, Held, Kind, Preferences, State, Ui, TASK_DIED,
+    GameRow, Held, Kind, LastLock, Preferences, State, Ui, TASK_DIED,
 };
 use gtk::{gio, glib, prelude::*, Align, PolicyType, StackTransitionType};
 use scs::Scheme;
@@ -38,6 +38,7 @@ pub(super) struct Settings {
     pub choose: gtk::Button,
     animations: gtk::Switch,
     compat: gtk::Switch,
+    ingame: gtk::Switch,
     release: gtk::Switch,
     tray: gtk::Switch,
     tray_hint: gtk::Label,
@@ -83,6 +84,15 @@ impl Settings {
                 "仅 Windows 支持基米包启动和兼容守护。"
             },
         );
+        let (ingame, _) = switch_row(
+            &body,
+            "尝试在 Steam 显示「游戏中」",
+            if cfg!(windows) {
+                "锁定请求发出后，尝试为原游戏显示「游戏中」。已有锁定时开启会立即尝试。无需启动游戏，关掉游戏后仍保持联动，直到交还、切换锁定、关闭此项或退出切换器。非 Steam 快捷方式不支持。失败不影响锁定，详情见「状态与日志」。"
+            } else {
+                "仅 Windows 支持锁定方案时联动 Steam 状态。"
+            },
+        );
         let (animations, _) = switch_row(
             &body,
             "界面动效",
@@ -118,6 +128,7 @@ impl Settings {
             choose,
             animations,
             compat,
+            ingame,
             release,
             tray,
             tray_hint,
@@ -134,6 +145,8 @@ impl Settings {
         self.animations.set_active(prefs.animations);
         self.compat
             .set_active(cfg!(windows) && prefs.launcher_compat);
+        self.ingame
+            .set_active(cfg!(windows) && prefs.auto_set_ingame_status);
         self.release.set_active(prefs.release_on_exit);
         self.tray.set_active(prefs.close_to_tray);
     }
@@ -157,6 +170,7 @@ pub(super) struct Drawer {
     hint: gtk::Label,
     entries: RefCell<Vec<Scheme>>,
     restore: RefCell<Option<String>>,
+    pub last: RefCell<Option<LastLock>>,
     pending: Cell<bool>,
     revision: Cell<u64>,
 }
@@ -209,6 +223,7 @@ impl Drawer {
             hint,
             entries: Default::default(),
             restore: Default::default(),
+            last: Default::default(),
             revision: Cell::new(0),
             pending: Cell::new(false),
         }
@@ -294,8 +309,12 @@ impl Drawer {
             .or(selected);
         self.entries.replace(entries);
         if let Some(index) = selected {
-            self.list
-                .select_row(self.list.row_at_index(index as i32).as_ref());
+            if let Some(row) = self.list.row_at_index(index as i32) {
+                self.list.select_row(Some(&row));
+                if self.last.borrow().is_some() {
+                    row.grab_focus();
+                }
+            }
         } else {
             self.hint.set_text(if self.entries.borrow().is_empty() {
                 "此游戏没有可用的 Steam 当前布局或关联方案。"
@@ -353,6 +372,11 @@ impl Ui {
             } else {
                 previous.launcher_compat
             },
+            auto_set_ingame_status: if cfg!(windows) {
+                s.ingame.is_active()
+            } else {
+                previous.auto_set_ingame_status
+            },
             release_on_exit: s.release.is_active(),
         };
         if previous == next {
@@ -369,6 +393,10 @@ impl Ui {
             if previous.launcher_compat && !next.launcher_compat {
                 state.ownership += 1;
             }
+            #[cfg(windows)]
+            if previous.auto_set_ingame_status != next.auto_set_ingame_status {
+                state.sync_ingame();
+            }
         }
         s.apply(next);
         self.sync();
@@ -378,7 +406,7 @@ impl Ui {
 
     pub(super) fn connect_panels(self: &Rc<Self>) {
         let s = &self.settings;
-        for toggle in [&s.animations, &s.release, &s.compat, &s.tray] {
+        for toggle in [&s.animations, &s.release, &s.compat, &s.ingame, &s.tray] {
             let weak = Rc::downgrade(self);
             toggle.connect_active_notify(move |_| {
                 if let Some(ui) = weak.upgrade() {
@@ -394,8 +422,18 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(self);
-        self.drawer.list.connect_row_selected(move |_, _| {
+        self.drawer.list.connect_row_selected(move |_, row| {
             if let Some(ui) = weak.upgrade() {
+                if row.is_some()
+                    && ui
+                        .drawer
+                        .last
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|r| ui.drawer.selected_id().as_ref() != Some(&r.scheme))
+                {
+                    ui.drawer.last.take();
+                }
                 ui.sync();
             }
         });
@@ -403,8 +441,10 @@ impl Ui {
 
     pub(super) fn sync_panels(&self, st: &State, selectable: bool) {
         let s = &self.settings;
-        s.compat
-            .set_sensitive(cfg!(windows) && !st.closing && !st.launch_busy && st.job.is_none());
+        let launcher_ready = cfg!(windows) && !st.closing && !st.launch_busy && st.job.is_none();
+        s.compat.set_sensitive(launcher_ready);
+        s.ingame
+            .set_sensitive(cfg!(windows) && !st.closing && st.job.is_none());
         s.tray
             .set_sensitive(!st.closing && (st.tray_available || st.prefs.close_to_tray));
         s.release.set_sensitive(!st.closing);
@@ -454,6 +494,7 @@ impl Ui {
     }
 
     pub(super) fn close_drawer(self: &Rc<Self>) {
+        self.drawer.last.take();
         self.drawer.stack.set_visible_child_name("detail");
         self.detail.schemes.grab_focus();
     }
@@ -483,22 +524,39 @@ impl Ui {
         let drawer = &self.drawer;
         drawer.clear();
         let (Some(game), Some(lib)) = (self.selected(), self.library()) else {
+            drawer.last.take();
             drawer.title.set_text("未选择游戏");
             drawer.hint.set_text("请选择游戏以查看方案。");
             return;
         };
         display(&drawer.title, &game.name);
+        if drawer
+            .last
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.game != game.id)
+        {
+            drawer.last.take();
+        }
         drawer.hint.set_text("正在读取当前布局与关联方案…");
         if self.state.borrow().scanning || drawer.pending.replace(true) {
             return;
         }
         let restore = drawer.restore.take();
+        let mut last = drawer.last.borrow().clone();
         let rev = drawer.revision.get();
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || scs::schemes(&lib, game.id))
-                .await
-                .unwrap_or_else(|_| Err(TASK_DIED.into()));
+            let result = gio::spawn_blocking(move || {
+                let entries = scs::schemes(&lib, game.id)?;
+                if let Some(record) = &mut last {
+                    scs::verify_account(&lib)?;
+                    record.scheme = record.match_scheme(&entries)?.id.clone();
+                }
+                Ok::<_, String>((entries, last))
+            })
+            .await
+            .unwrap_or_else(|_| Err(TASK_DIED.into()));
             let drawer = &ui.drawer;
             drawer.pending.set(false);
             if !drawer.is_open() || ui.state.borrow().exiting {
@@ -509,12 +567,26 @@ impl Ui {
                 return;
             }
             match result {
-                Ok(entries) => {
+                Ok((entries, last)) => {
                     let held = ui.state.borrow().held.clone().filter(|h| h.game == game.id);
+                    let restore = last.as_ref().map(|r| r.scheme.clone()).or(restore);
+                    if let Some(record) = &last {
+                        ui.message(
+                            Kind::Note,
+                            &format!("已选中「{}」，本次选择未改变锁定状态。", record.title),
+                        );
+                    }
+                    drawer.last.replace(last);
                     drawer.fill(entries, held.as_ref(), restore);
                 }
                 Err(e) => {
-                    drawer.hint.set_text(&e);
+                    if drawer.last.borrow().is_some() {
+                        drawer
+                            .hint
+                            .set_text(&format!("{e}。请返回后手动选择其他方案。"));
+                    } else {
+                        drawer.hint.set_text(&e);
+                    }
                     ui.message(Kind::Bad, &format!("方案读取失败，{e}"));
                 }
             }

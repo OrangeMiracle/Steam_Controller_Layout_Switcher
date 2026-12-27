@@ -1,4 +1,7 @@
 //! Desktop preferences, independent of Steam, account state and launcher.txt.
+mod last_lock;
+pub use last_lock::LastLock;
+
 use std::{
     env, fs,
     io::{self, Write},
@@ -10,6 +13,7 @@ pub struct Preferences {
     pub release_on_exit: bool,
     pub animations: bool,
     pub launcher_compat: bool,
+    pub auto_set_ingame_status: bool,
     pub close_to_tray: bool,
 }
 
@@ -19,6 +23,7 @@ impl Default for Preferences {
             release_on_exit: true,
             animations: true,
             launcher_compat: true,
+            auto_set_ingame_status: false,
             close_to_tray: false,
         }
     }
@@ -67,6 +72,7 @@ impl Preferences {
                 "release_on_exit" => prefs.release_on_exit = value,
                 "animations" => prefs.animations = value,
                 "launcher_compat" => prefs.launcher_compat = value,
+                "auto_set_ingame_status" => prefs.auto_set_ingame_status = value,
                 "close_to_tray" => prefs.close_to_tray = value,
                 _ => {}
             }
@@ -85,6 +91,7 @@ impl Preferences {
             writeln!(out, "release_on_exit={}", self.release_on_exit)?;
             writeln!(out, "animations={}", self.animations)?;
             writeln!(out, "launcher_compat={}", self.launcher_compat)?;
+            writeln!(out, "auto_set_ingame_status={}", self.auto_set_ingame_status)?;
             writeln!(out, "close_to_tray={}", self.close_to_tray)?;
             Ok(())
         })
@@ -255,6 +262,7 @@ mod tests {
         fs::create_dir(&dir)?;
         let file = dir.join("preferences.ini");
         assert_eq!(Preferences::read_from(&file)?, Preferences::default());
+        assert!(!Preferences::default().auto_set_ingame_status);
         fs::write(
             &file,
             "animations = false\r\nunknown=true\r\nclose_to_tray=invalid",
@@ -270,6 +278,7 @@ mod tests {
             release_on_exit: false,
             animations: false,
             launcher_compat: false,
+            auto_set_ingame_status: true,
             close_to_tray: true,
         };
         changed.write_to(&file)?;

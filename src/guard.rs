@@ -14,7 +14,8 @@ use windows_sys::Win32::{
     System::Diagnostics::ToolHelp::*,
 };
 
-const GAME: u32 = 2622380;
+pub(crate) const GAME: u32 = 2622380;
+mod telemetry;
 const CONNECTED: DEVPROPKEY = DEVPROPKEY {
     fmtid: windows_sys::core::GUID::from_u128(0x83da6326_97a6_4088_9453_a1923f573b29),
     pid: 15,
@@ -78,6 +79,8 @@ struct Devices {
     receiver: bool,
     other: bool,
     battery: Option<u8>,
+    wired_level: Option<u8>,
+    puck: Option<telemetry::Reading>,
 }
 impl Devices {
     fn add(&mut self, pid: u16, bt: Option<u8>) {
@@ -101,7 +104,10 @@ impl Devices {
     fn label(&self) -> String {
         let mut labels = Vec::new();
         if self.usb {
-            labels.push("Steam 手柄 USB".to_owned());
+            labels.push(match self.wired_level {
+                Some(p) => format!("Steam 手柄 USB {p}%"),
+                None => "Steam 手柄 USB".to_owned(),
+            });
         }
         if self.ble1 {
             labels.push("一代蓝牙".to_owned());
@@ -112,7 +118,9 @@ impl Devices {
                 None => "二代蓝牙".to_owned(),
             });
         }
-        if self.receiver {
+        if let Some(reading) = self.puck {
+            labels.push(reading.label());
+        } else if self.receiver {
             labels.push("已检测到 2.4G 接收器（连接待确认）".to_owned());
         }
         if self.third_party_only() {
@@ -143,10 +151,11 @@ impl Drop for Handle {
     }
 }
 
-fn devices() -> Option<Devices> {
+fn devices(sample: bool) -> Option<Devices> {
     let mut result = Devices::default();
+    let mut slots = Vec::new();
     // SAFETY: each Win32 structure has its ABI-specific size, and all handles
-    // stay alive for the duration of their queries. No HID read/write access.
+    // stay alive for the duration of their queries. Session checks use metadata only.
     unsafe {
         let mut guid = zeroed();
         HidD_GetHidGuid(&mut guid);
@@ -214,6 +223,11 @@ fn devices() -> Option<Devices> {
                     _ => None,
                 };
                 result.add(pid, bt);
+                if sample && matches!(pid, 0x1302 | 0x1304 | 0x1305) {
+                    if let Some(slot) = telemetry::Slot::open(h.0, path, pid) {
+                        slots.push(slot);
+                    }
+                }
             } else if !result.other {
                 let mut data = 0;
                 if HidD_GetPreparsedData(h.0, &mut data) != 0 {
@@ -229,16 +243,17 @@ fn devices() -> Option<Devices> {
             }
         }
     }
+    telemetry::sample(slots, &mut result);
     Some(result)
 }
 
 pub fn device_status() -> String {
-    devices()
+    devices(true)
         .map(|d| d.label())
         .unwrap_or_else(|| "手柄检测失败".to_owned())
 }
 pub fn third_party_only() -> bool {
-    devices().is_some_and(|d| d.third_party_only())
+    devices(false).is_some_and(|d| d.third_party_only())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +266,7 @@ pub enum Action {
     Stop,
 }
 
-fn filetime() -> u64 {
+pub(crate) fn filetime() -> u64 {
     116444736000000000
         + (SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -260,7 +275,13 @@ fn filetime() -> u64 {
             / 100) as u64
 }
 
-fn record_pid(bytes: &[u8], run: &str, start: u64, now: u64) -> Option<u32> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LanRecord {
+    pub pid: u32,
+    pub created: u64,
+}
+
+pub(crate) fn record(bytes: &[u8], run: &str, start: u64, now: u64) -> Option<LanRecord> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value["runId"].as_str()? != run {
         return None;
@@ -269,7 +290,7 @@ fn record_pid(bytes: &[u8], run: &str, start: u64, now: u64) -> Option<u32> {
         .as_u64()
         .or_else(|| value["creation"].as_str()?.parse().ok())?;
     let pid = u32::try_from(value["pid"].as_u64()?).ok()?;
-    (pid != 0 && (start..=now).contains(&created)).then_some(pid)
+    (pid != 0 && (start..=now).contains(&created)).then_some(LanRecord { pid, created })
 }
 fn sdl_ready(log: &[u8]) -> bool {
     const TAG: &[u8] = b"LANSTEAM|PAD_SDL init=1";
@@ -277,7 +298,7 @@ fn sdl_ready(log: &[u8]) -> bool {
         .enumerate()
         .any(|(i, s)| s == TAG && log.get(i + TAG.len()).map_or(true, u8::is_ascii_whitespace))
 }
-fn prefix(path: PathBuf) -> Option<Vec<u8>> {
+pub(crate) fn prefix(path: PathBuf) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     File::open(path)
         .ok()?
@@ -290,6 +311,16 @@ fn prefix(path: PathBuf) -> Option<Vec<u8>> {
 pub(crate) fn running(launcher: &str) -> Option<(bool, Vec<u32>)> {
     let mut active = false;
     let mut games = Vec::new();
+    processes(|name, pid, _| match name {
+        "nightreign.exe" => games.push(pid),
+        "hajimimod.exe" | "nightreignmodlauncher.exe" => active = true,
+        _ if name == launcher => active = true,
+        _ => {}
+    })?;
+    Some((active, games))
+}
+
+pub(crate) fn processes(mut visit: impl FnMut(&str, u32, u32)) -> Option<()> {
     // Only process names and IDs from a snapshot. Never open the game.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -305,18 +336,14 @@ pub(crate) fn running(launcher: &str) -> Option<(bool, Vec<u32>)> {
         loop {
             let len = entry.szExeFile.iter().position(|&c| c == 0)?;
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
-            match name.as_str() {
-                "nightreign.exe" => games.push(entry.th32ProcessID),
-                "hajimimod.exe" | "nightreignmodlauncher.exe" => active = true,
-                _ if name == launcher => active = true,
-                _ => {}
-            }
+            visit(&name, entry.th32ProcessID, entry.th32ParentProcessID);
             if Process32NextW(snap.0, &mut entry) == 0 {
-                break;
+                return (windows_sys::Win32::Foundation::GetLastError()
+                    == windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES)
+                    .then_some(());
             }
         }
     }
-    Some((active, games))
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -466,7 +493,9 @@ impl Guard {
         guard.preheld_game = held == Some(GAME) && guard.console.last_direct_game() == Some(true);
         guard
     }
-    fn lan(&mut self, pid: u32) -> Option<()> {
+    // Game presence needs a fresh launcher record. Only controller actions
+    // additionally require the LAN controller log to report SDL readiness.
+    pub(crate) fn lan_pid(&mut self) -> Option<u32> {
         let stamp = fs::metadata(&self.runs).ok()?.modified().ok()?;
         if self.dir_stamp != Some(stamp) {
             self.latest = fs::read_dir(&self.runs)
@@ -479,9 +508,13 @@ impl Guard {
         }
         let run = self.latest.as_ref()?;
         let json = prefix(run.join("lan-native.json"))?;
-        if record_pid(&json, run.file_name()?.to_str()?, self.start, filetime())? != pid {
+        record(&json, run.file_name()?.to_str()?, self.start, filetime()).map(|r| r.pid)
+    }
+    fn lan(&mut self, pid: u32) -> Option<()> {
+        if self.lan_pid()? != pid {
             return None;
         }
+        let run = self.latest.as_ref()?;
         sdl_ready(&prefix(run.join("lan-steam.log"))?).then_some(())
     }
 
@@ -567,7 +600,7 @@ impl Guard {
                     now.duration_since(since) >= Duration::from_millis(400)
                 });
             if ready && self.console.fragment.is_empty() && self.lan(*pid).is_some() {
-                let d = devices()?;
+                let d = devices(false)?;
                 // Enumeration may take time. Recheck for a takeover before dispatch.
                 let extra = self.console.appended()?;
                 if !extra.is_empty() || !self.console.fragment.is_empty() {
@@ -584,6 +617,11 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a live controller"]
+    fn live_device() {
+        println!("{}", device_status());
+    }
     #[test]
     fn only_online_triton() {
         let mut d = Devices::default();
@@ -607,10 +645,16 @@ mod tests {
     #[test]
     fn session_evidence() {
         let data = br#"{"runId":"abc","creation":"123","pid":42}"#;
-        assert_eq!(record_pid(data, "abc", 100, 124), Some(42));
-        assert_eq!(record_pid(data, "abc", 124, 125), None);
-        assert_eq!(record_pid(data, "abc", 100, 122), None);
-        assert_eq!(record_pid(data, "def", 100, 124), None);
+        assert_eq!(
+            record(data, "abc", 100, 124),
+            Some(LanRecord {
+                pid: 42,
+                created: 123
+            })
+        );
+        assert_eq!(record(data, "abc", 124, 125), None);
+        assert_eq!(record(data, "abc", 100, 122), None);
+        assert_eq!(record(data, "def", 100, 124), None);
         assert!(sdl_ready(b"LANSTEAM|PAD_SDL init=1\r\n"));
         assert!(!sdl_ready(b"LANSTEAM|PAD_SDL init=10"));
     }

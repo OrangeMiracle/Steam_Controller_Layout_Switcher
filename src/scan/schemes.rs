@@ -4,11 +4,19 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Scheme {
+    pub(crate) game: u32,
     pub id: String,
     pub layout: Layout,
     pub current: bool,
     pub source: String,
     pub can_auto_xinput: bool,
+}
+
+pub(crate) fn current_id(game: u32, layout: &Layout) -> String {
+    format!(
+        "local:{game}:{}",
+        layout.path.file_name().unwrap().to_string_lossy()
+    )
 }
 
 pub(super) fn association(map: &Node, shortcuts: &Shortcuts) -> Option<u32> {
@@ -116,7 +124,7 @@ fn registered(
     items
 }
 
-pub(super) fn read_layout(path: &Path) -> Option<(String, Node)> {
+pub(crate) fn read_layout(path: &Path) -> Option<(String, Node)> {
     if !deploy::inspect(path, false).ok()? || path.metadata().ok()?.len() > 2097152 {
         return None;
     }
@@ -187,11 +195,8 @@ fn collect(lib: &Library, only: Option<u32>) -> Result<HashMap<u32, Vec<Scheme>>
             active.insert(game.id, format!("workshop:{}", item.trim_end_matches('/')));
         }
         list.push(Scheme {
-            id: format!(
-                "local:{}:{}",
-                game.id,
-                layout.path.file_name().unwrap().to_string_lossy()
-            ),
+            game: game.id,
+            id: current_id(game.id, layout),
             layout: layout.clone(),
             current: true,
             source: "Steam 当前布局".into(),
@@ -245,6 +250,7 @@ fn collect(lib: &Library, only: Option<u32>) -> Result<HashMap<u32, Vec<Scheme>>
                 title = path.file_name().unwrap().to_string_lossy().into_owned();
             }
             list.push(Scheme {
+                game,
                 id: sid.clone(),
                 layout: Layout {
                     path: path.clone(),
